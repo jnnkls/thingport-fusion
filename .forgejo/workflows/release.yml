@@ -29,8 +29,9 @@ jobs:
           set -euo pipefail
           git-cliff --latest --strip header > notes.md
           git archive --format=zip -o ThingportFusion.zip "$TAG" ThingportFusion README.md
-          jq -n --arg tag "$TAG" --rawfile body notes.md '{tag_name: $tag, name: $tag, body: $body}' \
+          # node, because the runner image has no jq
+          node -e 'const t = process.env.TAG; console.log(JSON.stringify({tag_name: t, name: t, body: require("fs").readFileSync("notes.md", "utf8")}))' \
             | curl -fsSL -X POST "$API/releases" -H "Authorization: token $RELEASE_TOKEN" -H "Content-Type: application/json" -d @- \
-            | jq -r .id > id
+            | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).id' > id
           curl -fsSL -X POST "$API/releases/$(cat id)/assets?name=ThingportFusion.zip" \
             -H "Authorization: token $RELEASE_TOKEN" -F "attachment=@ThingportFusion.zip"

@@ -13,6 +13,7 @@ Fusion add-in (Python standard library only) that syncs designs to Thingport thr
   against a fake server, the keychain on macOS.
 - Open: never run inside Fusion, on Windows, or against a real Thingport. Check there whether `HttpRequest` follows
   redirects with the token and whether it times out.
+- The 0.1.0 release was made by hand (the CI job needed `jq`, now fixed); check the job with the next tag.
 - Left out: prompt after saving, category and tags when sending.
 
 ## Pitfalls
