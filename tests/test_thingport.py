@@ -4,8 +4,10 @@ import json
 import os
 import re
 import sys
+import time
 import unittest
 import zipfile
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ThingportFusion"))
 from lib import thingport as tp
@@ -184,6 +186,47 @@ class SendTest(unittest.TestCase):
             tp.send(self.client, model, "urn:other", WEB, "Halter", 1, FILES, link=True)
         self.assertEqual(self.server.models[model]["description"], before)
 
+    def shared_model(self):
+        model = self.server.add("Mine", title="Box")
+        for item, name, version in [(ITEM, "Lid", 3), ("urn:other", "Base", 2)]:
+            tp.send(self.client, model, item, WEB, name, version, FILES, link=True)
+        return model
+
+    def test_renaming_to_a_siblings_name_is_refused(self):
+        model = self.shared_model()
+        before = self.server.kinds(model)
+        for version in (2, 3, 4):
+            with self.assertRaisesRegex(tp.ThingportError, "another Fusion design"):
+                tp.send(self.client, model, "urn:other", WEB, "Lid", version, FILES)
+            with self.assertRaisesRegex(tp.ThingportError, "another Fusion design"):
+                tp.sync_target(self.client, [], "urn:other", "Lid", version)
+        self.assertEqual(self.server.kinds(model), before)
+
+    def test_a_siblings_former_name_stays_taken(self):
+        model = self.shared_model()
+        for version in (4, 5):  # a rename must not lock the design out of its own files
+            tp.send(self.client, model, ITEM, WEB, "Cover", version, FILES)
+        self.assertEqual(tp.sync_target(self.client, [], ITEM, "Cover", 5)[0], "current")
+        for name in ("Lid", "Cover"):
+            with self.assertRaisesRegex(tp.ThingportError, "another Fusion design"):
+                tp.send(self.client, model, "urn:other", WEB, name, 9, FILES)
+
+    def test_a_broken_first_send_keeps_the_name_taken(self):
+        model = self.server.add("Mine", title="Box")
+        self.server.fail_on = "add_model_files"
+        with self.assertRaisesRegex(tp.ThingportError, "turned off"):
+            tp.send(self.client, model, ITEM, WEB, "Lid", 1, FILES, link=True)
+        self.server.fail_on = None
+        with self.assertRaisesRegex(tp.ThingportError, "another Fusion design"):
+            tp.send(self.client, model, "urn:other", WEB, "Lid", 1, FILES, link=True)
+        tp.send(self.client, model, ITEM, WEB, "Lid", 1, FILES)
+        self.assertEqual(len(self.server.kinds(model)), 3)
+
+    def test_a_model_that_would_be_refused_is_not_suggested(self):
+        self.send(1, name="Lid")
+        models = [tp.with_file_names(self.client, m) for m in tp.all_models(self.client)]
+        self.assertEqual(tp.sync_target(self.client, models, "urn:other", "Lid", 1)[0], "new")
+
     def test_too_large_file_sends_nothing(self):
         with self.assertRaisesRegex(tp.ThingportError, "24 MB"):
             tp.send(self.client, None, ITEM, WEB, "X", 1, {"3mf": bytes(tp.MAX_FILE_BYTES + 1)})
@@ -261,6 +304,29 @@ class InputTest(unittest.TestCase):
         for status, text in [(401, "{}"), (502, "<html>"), (200, "[]"), (200, "[" * 200000), (403, '{"error":{"message":"off"}}')]:
             with self.assertRaises(tp.ThingportError):
                 tp.Client("https://t", "tp_x", lambda *_, a=(status, text): a).call("get_model", id="x")
+
+    def test_server_text_is_cut_and_never_shows_the_token(self):
+        for answer in ({"error": {"message": "Bearer tp_secret " + "x" * 9999}},
+                       {"result": {"isError": True, "content": [{"text": "Bearer tp_secret " + "x" * 9999}]}}):
+            client = tp.Client("https://t.example", "tp_secret", lambda *_, a=answer: (200, json.dumps(a)))
+            with self.assertRaises(tp.ThingportError) as caught:
+                client.call("search_models")
+            self.assertNotIn("tp_secret", str(caught.exception))
+            self.assertLess(len(str(caught.exception)), 400)
+
+    def test_an_endless_list_ends(self):
+        client = mock.Mock()
+        client.call = lambda tool, limit, offset: {
+            "models": [{"id": f"m{offset + i}", "title": "x", "primary_file": None} for i in range(limit)]}
+        with self.assertRaisesRegex(tp.ThingportError, "more models"):
+            tp.all_models(client)
+
+    def test_a_huge_description_is_not_searched_for_a_link(self):
+        client = mock.Mock()
+        client.call.return_value = {"description": "abcdefghijklmnopqrstuvwx " * 200_000 + tp.LINK_LINE}
+        started = time.monotonic()
+        self.assertIsNone(tp.linked_item_id(client, "m1"))
+        self.assertLess(time.monotonic() - started, 1)
 
     def test_settings(self):
         self.assertEqual(tp.check_settings(" https://t.example/ ", " tp_a-B_1 "), ("https://t.example", "tp_a-B_1"))

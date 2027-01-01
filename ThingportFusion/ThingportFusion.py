@@ -270,7 +270,7 @@ class _SyncReview(adsk.core.InputChangedEventHandler):
         table.maximumVisibleRows = 15
         # Two designs of one name can't share a model, so neither gets it without a choice.
         names = [(target[1], file.name.casefold()) for _, file, target in rows if target[0] == "suggested"]
-        self._rows = []
+        self._rows, self._create_new = [], True
         for number, (project, file, (kind, model_id, title)) in enumerate(rows):
             similar = [] if kind == "update" else thingport.similar_models(models, file.name)
             new = ("Create a new model", None, False)
@@ -320,6 +320,7 @@ class _SyncReview(adsk.core.InputChangedEventHandler):
 
     def notify(self, args):
         if args.input.id == "new":
+            self._create_new = args.input.value
             for row in self._rows:
                 # A model picked through the search stays.
                 if row["new"] and row["options"] is row["default"][0]:
@@ -328,7 +329,8 @@ class _SyncReview(adsk.core.InputChangedEventHandler):
             row = self._rows[int(args.input.id.removeprefix("search"))]
             text = args.input.value
             if not text.strip():
-                self._fill(row, *row["default"])
+                options, selected = row["default"]
+                self._fill(row, options, selected if self._create_new or not row["new"] else 0)
                 return
             hits = thingport.matching_models(self._models, text)
             self._fill(row, [*map(self._add_to, hits), ("Create a new model", None, False)], int(bool(hits)))

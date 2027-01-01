@@ -146,6 +146,21 @@ class SyncTest(unittest.TestCase):
         self.search(review, 1, "")
         self.assertEqual([m for _, m, _ in review.jobs()], [None, None])
 
+    def test_clearing_a_search_does_not_bring_back_a_left_out_design(self):
+        review = self.review(("new", None, ""), models=[("m1", "Box")])
+        changed = mock.Mock()
+        changed.input.id, changed.input.value = "new", False
+        review.notify(changed)
+        for text in ("box", ""):
+            self.search(review, 0, text)
+        self.assertEqual(review.jobs(), [])
+
+    def test_punctuation_alone_finds_nothing(self):
+        review = self.review(("new", None, ""), models=[("m1", "Newest")])
+        for text in "-_(.":
+            self.search(review, 0, text)
+            self.assertEqual(review.jobs(), [])
+
     def test_similar_models_need_a_choice(self):
         review = self.review(("new", None, ""), models=[])
         self.assertEqual(len(review.jobs()), 1)

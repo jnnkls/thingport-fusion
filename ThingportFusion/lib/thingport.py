@@ -13,7 +13,11 @@ import zipfile
 MAX_FILE_BYTES = 24 * 1024 * 1024  # Thingport's limit per MCP call
 # The add-in's own files. Found by this ending alone, as Thingport may change the start of a name.
 OWN_FILE = re.compile(r".* v([0-9]{1,6}) fusion\.(3mf|step|f3d)(?:\.zip)?", re.IGNORECASE | re.DOTALL)
+MAX_DESCRIPTION = 50_000  # Thingport's own limit; a longer one would keep Fusion busy
+MAX_PAGES = 400
 LINK_LINE = "Fusion link, do not edit:"
+# The name a design was last sent under, and its marker.
+LINKED_NAME = re.compile(rf"\[Open ([^\]]{{1,300}}) on Fusion's website\]\([^)]{{1,2000}}\)\s+{LINK_LINE} (fusion[0-9a-f]{{24}})")
 
 
 class ThingportError(Exception):
@@ -31,6 +35,11 @@ class Client:
             "Accept": "application/json, text/event-stream",
         }
         self._post = post
+        self._token = token
+
+    def quoted(self, text):
+        """Server text for a message box: it may be huge, or repeat the token."""
+        return str(text).replace(self._token, "***")[:300]
 
     def call(self, tool, **arguments):
         body = json.dumps(
@@ -42,10 +51,10 @@ class Client:
         try:
             answer = json.loads(text)
             if status != 200 or "error" in answer:
-                raise ThingportError(f"Thingport answered {status}: {answer['error']['message']}")
+                raise ThingportError(f"Thingport answered {status}: {self.quoted(answer['error']['message'])}")
             content = answer["result"]["content"][0]["text"]
             if answer["result"].get("isError"):
-                raise ThingportError(f"{tool}: {content}")
+                raise ThingportError(f"{tool}: {self.quoted(content)}")
             return json.loads(content)
         except (ValueError, KeyError, IndexError, TypeError, RecursionError) as err:
             raise ThingportError(f"Unexpected answer from Thingport (HTTP {status}).") from err
@@ -95,7 +104,7 @@ def _link_text(item_id, web_url, name):
 def linked_item_id(client, model_id):
     """Fusion's cloud ID of the one design a model is linked to, else None. It is a part of the design's web address."""
     description = client.call("get_model", id=model_id)["description"] or ""
-    if description.count(LINK_LINE) != 1:
+    if len(description) > MAX_DESCRIPTION or description.count(LINK_LINE) != 1:
         return None
     for part in re.findall(r"[A-Za-z0-9_-]{20,}", description):
         try:
@@ -113,19 +122,24 @@ def _plain(text):
 
 def all_models(client):
     """(id, title, name of the first file) of every model, newest first."""
-    models, more = {}, True
-    while more:
+    models = {}
+    for _ in range(MAX_PAGES):
         page = client.call("list_models", limit=50, offset=len(models))["models"]
         before = len(models)
         models.update({m["id"]: (m["id"], m["title"], *_stems([m["primary_file"] or {}])) for m in page})
-        more = len(page) == 50 and len(models) > before
-    return list(models.values())
+        if len(page) < 50 or len(models) == before:
+            return list(models.values())
+    raise ThingportError("Thingport lists more models than this add-in can compare.")
 
 
 def with_file_names(client, model):
     """The model with the names of all its files, as a design's name often survives only there."""
     found = client.call("get_model", id=model[0])
     return (*model[:2], *_stems([*found["files"], *found["supporting_files"]]))
+
+
+def _file_names(model):
+    return [f["name"] for f in (*model["files"], *model["supporting_files"])]
 
 
 def _stems(files):
@@ -140,6 +154,8 @@ def matching_models(models, text, limit=8):
     if linked:
         return linked
     typed = _plain(text)
+    if text.strip() and not typed:
+        return []
     hits = [m for m in models if any(all(w in _plain(name) for w in typed.split()) for name in m[1:])]
     return sorted(hits, key=lambda m: not _plain(m[1]).startswith(typed))[:limit]
 
@@ -170,17 +186,42 @@ def suggest_model(client, models, name, opened_from=""):
     # A model can hold several designs, but one that only shares the title is another design's.
     in_files = {m[0] for m in models if _plain(name) in map(_plain, m[2:])}
     free = [
-        (m["id"], m["title"]) for m in found if m["id"] in in_files or LINK_LINE not in (m["description"] or "")
+        (m["id"], m["title"])
+        for m in found
+        if LINK_LINE not in (m["description"] or "")
+        or (m["id"] in in_files and not _name_taken(m["description"], _file_names(m), marker(""), name))
     ]
     return free[0] if len(free) == 1 else None
 
 
-def link_model(client, model_id, item_id, web_url, name):
+def link_model(client, model_id, item_id, web_url, name, add=True):
+    """Links the model if `add`, and records the new name of a linked design that was renamed."""
     description = client.call("get_model", id=model_id)["description"] or ""
-    if marker(item_id) in description:
-        return
-    text = f"{description}\n\n{_link_text(item_id, web_url, name)}".strip()
-    client.call("edit_model", model_id=model_id, description=text)
+    mark, link = marker(item_id), _link_text(item_id, web_url, name)
+    if mark not in description:
+        text = f"{description}\n\n{link}".strip() if add else description
+    else:
+        text = LINKED_NAME.sub(lambda m: link if m[2] == mark else m[0], description)
+    if text != description:
+        client.call("edit_model", model_id=model_id, description=text)
+
+
+def _name_taken(description, file_names, mark, name):
+    """Whether the design would get mixed up with another one in the model: files are told apart by name only."""
+    others = description.count(LINK_LINE) - (mark in description)
+    if not others:
+        return False
+    wanted = _plain(file_base(name))
+    names = {m[2]: _plain(m[1]) for m in LINKED_NAME.finditer(description)}
+    if any(known == wanted for other, known in names.items() if other != mark):
+        return True
+    # shortcut: a design renamed back to a name it had before is refused too, as those files could be another's.
+    mine = names.get(mark, wanted if mark in description else None)
+    return mine != wanted and any(OWN_FILE.fullmatch(f) and _own_name(f) == wanted for f in file_names)
+
+
+def _own_name(file_name):
+    return _plain(re.sub(r" v[0-9]+ fusion\.[\w.]+$", "", file_name, flags=re.IGNORECASE))
 
 
 def _own_files(client, model_id, item_id, name):
@@ -188,13 +229,15 @@ def _own_files(client, model_id, item_id, name):
     description = client.call("get_model", id=model_id)["description"] or ""
     shared = description.count(LINK_LINE) > (marker(item_id) in description)
     listed = client.call("list_model_files", model_id=model_id)["files"]
+    if _name_taken(description, [f["name"] for f in listed], marker(item_id), name):
+        raise ThingportError("That Thingport model already has another Fusion design of this name. Rename one of them.")
     matches = [(f, OWN_FILE.fullmatch(f["name"])) for f in listed]
     # shortcut: in a model with several designs, a renamed one no longer finds its older files, so an old plate stays.
     start = _plain(file_base(name))
     return [
         (f, int(m[1]), m[2].lower())
         for f, m in matches
-        if m and (not shared or _plain(re.sub(r" v[0-9]+ fusion\.[\w.]+$", "", f["name"], flags=re.IGNORECASE)) == start)
+        if m and (not shared or _own_name(f["name"]) == start)
     ]
 
 
@@ -256,11 +299,7 @@ def send(client, model_id, item_id, web_url, name, version, files, link=False):
     sent = _own_files(client, model_id, item_id, name)
     if any(v > version for _, v, _ in sent):
         raise ThingportError("Thingport already has a newer version of this design.")
-    if link:
-        description = client.call("get_model", id=model_id)["description"] or ""
-        if sent and LINK_LINE in description and marker(item_id) not in description:
-            raise ThingportError("That Thingport model already has another Fusion design of this name.")
-        link_model(client, model_id, item_id, web_url, name)
+    link_model(client, model_id, item_id, web_url, name, add=link)
 
     present = {ext for _, v, ext in sent if v == version}
     for ext, data in files.items():
@@ -270,7 +309,7 @@ def send(client, model_id, item_id, web_url, name, version, files, link=False):
         answer = client.call("add_model_files", model_id=model_id, files=[file])
         failed = [r["error"] for r in answer["results"] if r.get("error")]
         if failed:
-            raise ThingportError(f"{file['name']} could not be saved: {failed[0]}")
+            raise ThingportError(f"{file['name']} could not be saved: {client.quoted(failed[0])}")
 
     for file, v, _ in _own_files(client, model_id, item_id, name):
         if v < version and file["kind"] == "plate":
