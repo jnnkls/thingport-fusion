@@ -107,17 +107,21 @@ class SyncTest(unittest.TestCase):
         file.name = name
         return file
 
-    def review(self, *targets):
+    def review(self, *targets, models=(), names="0123456789"):
         command = mock.MagicMock()
         self.choices = [Choice() for _ in targets]
         command.commandInputs.addDropDownCommandInput.side_effect = self.choices
-        return addin._SyncReview(command, [("P", self.file(str(i)), t) for i, t in enumerate(targets)], 0)
+        return addin._SyncReview(command, [("P", self.file(names[i]), t) for i, t in enumerate(targets)], 0, models)
 
     def test_defaults_and_shared_suggestions(self):
         review = self.review(("update", "a", "A"), ("suggested", "b", "B"), ("new", None, ""),
-                             ("suggested", "c", "C"), ("suggested", "c", "C"))
+                             ("suggested", "c", "C"), ("suggested", "c", "C"), names="01233")
         self.assertEqual([(f.name, m, link) for f, m, link in review.jobs()],
                          [("0", "a", False), ("1", "b", True), ("2", None, False)])
+
+    def test_differently_named_designs_share_a_model(self):
+        review = self.review(("suggested", "c", "C"), ("suggested", "c", "C"))
+        self.assertEqual([m for _, m, _ in review.jobs()], ["c", "c"])
 
     def test_new_designs_can_be_left_out_at_once(self):
         review = self.review(("update", "a", "A"), ("new", None, ""))
@@ -127,6 +131,28 @@ class SyncTest(unittest.TestCase):
         changed.input.id, changed.input.value = "new", False
         review.notify(changed)
         self.assertEqual([m for _, m, _ in review.jobs()], ["a"])
+
+    def search(self, review, number, text):
+        changed = mock.Mock()
+        changed.input.id, changed.input.value = f"search{number}", text
+        review.notify(changed)
+
+    def test_a_model_can_be_searched_for_one_design(self):
+        review = self.review(("new", None, ""), ("new", None, ""), models=[("m1", "Backofen Knauf", "nob"), ("m2", "Box")])
+        self.search(review, 1, "backofen")
+        self.assertEqual([(m, link) for _, m, link in review.jobs()], [(None, False), ("m1", True)])
+        self.search(review, 1, "nothing like it")
+        self.assertEqual(len(review.jobs()), 1)
+        self.search(review, 1, "")
+        self.assertEqual([m for _, m, _ in review.jobs()], [None, None])
+
+    def test_similar_models_need_a_choice(self):
+        review = self.review(("new", None, ""), models=[])
+        self.assertEqual(len(review.jobs()), 1)
+        with mock.patch.object(addin.thingport, "similar_models", return_value=[("m1", "Knauf")]):
+            review = self.review(("new", None, ""))
+        self.assertEqual(review.jobs(), [])
+        self.assertEqual([i.title for i in self.choices[0].listItems], ["Skip", "Create a new model", "Add to: Knauf"])
 
     def test_designs_in_subfolders_are_found_and_drawings_are_not(self):
         sub = mock.Mock(dataFiles=collection(self.file("b")), dataFolders=collection())

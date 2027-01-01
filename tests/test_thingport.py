@@ -63,7 +63,12 @@ class FakeThingport:
         return {"models": found[offset : offset + limit]}
 
     def get_model(self, id):
-        return {"id": id, "title": self.models[id]["title"], "description": self.models[id]["description"] or None}
+        model = self.models[id]
+        files = {
+            key: [{"name": f["name"]} for f in model["files"] if (f["kind"] == "plate") == (key == "files")]
+            for key in ("files", "supporting_files")
+        }
+        return {"id": id, "title": model["title"], "description": model["description"] or None, **files}
 
     def edit_model(self, model_id, description):
         self.models[model_id]["description"] = description
@@ -158,10 +163,23 @@ class SendTest(unittest.TestCase):
             self.assertLessEqual(len(sent.encode()), 240)
             self.assertTrue(tp.OWN_FILE.fullmatch(sent))
 
-    def test_linked_model_cannot_be_taken_over(self):
+    def test_one_model_can_hold_several_designs(self):
+        model = self.server.add("Mine", title="Photobox")
+        for version, item, name in [(5, ITEM, "LED"), (2, "urn:other", "Monitor"), (6, ITEM, "LED"), (3, "urn:other", "Monitor")]:
+            tp.send(self.client, model, item, WEB, name, version, FILES, link=True)
+        plates = sorted(n for n, kind in self.server.kinds(model).items() if kind == "plate")
+        self.assertEqual(plates, ["LED v6 fusion.3mf", "Monitor v3 fusion.3mf"])
+        self.assertEqual(self.server.models[model]["description"].count(tp.LINK_LINE), 2)
+        for item, name, version in [(ITEM, "LED", 6), ("urn:other", "Monitor", 3)]:
+            self.assertEqual(tp.sync_target(self.client, [], item, name, version)[0], "current")
+        self.assertIsNone(tp.linked_item_id(self.client, model))
+
+    def test_two_designs_of_one_name_in_a_model_are_refused(self):
         model = self.send(1)
-        with self.assertRaisesRegex(tp.ThingportError, "another"):
-            tp.link_model(self.client, model, "urn:other", WEB)
+        before = self.server.models[model]["description"]
+        with self.assertRaisesRegex(tp.ThingportError, "another Fusion design"):
+            tp.send(self.client, model, "urn:other", WEB, "Halter", 1, FILES, link=True)
+        self.assertEqual(self.server.models[model]["description"], before)
 
     def test_too_large_file_sends_nothing(self):
         with self.assertRaisesRegex(tp.ThingportError, "24 MB"):
@@ -209,7 +227,7 @@ class SuggestTest(unittest.TestCase):
         self.server.add(title="Box")
         source = self.server.add(title="Other")
         self.assertEqual(self.suggest("Box", source), (source, "Other"))
-        tp.link_model(self.client, source, ITEM, WEB)
+        tp.link_model(self.client, source, ITEM, WEB, "Halter")
         self.assertIsNone(self.suggest("Box", source))
         self.server.fail_on = "get_model"
         self.assertIsNone(self.suggest("Box", "gone"))
@@ -229,14 +247,38 @@ class InputTest(unittest.TestCase):
                 tp.check_settings(url, token)
 
     def test_web_url_cannot_add_markdown(self):
-        self.assertNotIn("evil", tp._link_text(ITEM, "https://x/) ![p](https://evil/p.png)"))
-        self.assertIn(WEB, tp._link_text(ITEM, WEB))
+        self.assertNotIn("evil", tp._link_text(ITEM, "https://x/) ![p](https://evil/p.png)", "a](https://evil)"))
+        self.assertIn(WEB, tp._link_text(ITEM, WEB, "Halter"))
 
     def test_search_while_typing(self):
         models = [("id1", "Skadis PC-Rack", ""), ("id2", "Rack Türgriff", ""), ("id3", "Box", "")]
         for text, ids in [("rack", ["id2", "id1"]), ("pc ska", ["id1"]), ("tu\u0308r", ["id2"]), ("xyz", []),
                           ("https://t.example/models/id3?x=1", ["id3"]), ("", ["id1", "id2", "id3"])]:
             self.assertEqual([m[0] for m in tp.matching_models(models, text)], ids, text)
+
+
+class FileNameTest(unittest.TestCase):
+    setUp = SendTest.setUp
+
+    def models(self):
+        return [tp.with_file_names(self.client, m) for m in tp.all_models(self.client)]
+
+    def test_designs_are_found_by_any_file_name_even_in_a_linked_model(self):
+        model = self.server.add(names=["a.3mf", "Photobox_LED v5.f3d", "Photobox_Monitor v12.step"], title="Photobox")
+        tp.link_model(self.client, model, "urn:other", WEB, "Photobox_Monitor")
+        self.assertEqual(tp.suggest_model(self.client, self.models(), "Photobox_LED"), (model, "Photobox"))
+
+    def test_similar_names(self):
+        knob = self.server.add(names=["CE3PRO_nob_test v3.3mf"], title="Backofen Ersatzknauf")
+        self.server.add(title="Skadis Halter")
+        models = self.models()
+        self.assertEqual([m[0] for m in tp.similar_models(models, "nob test 2")], [knob])
+        self.assertEqual(tp.similar_models(models, "Ganz was anderes Halter"), [])
+        self.assertEqual(tp.similar_models(models, "1"), [])
+
+    def test_search_covers_file_names(self):
+        model = self.server.add(names=["ipcam_holder v2.f3d"], title="IP-Kamera Halter")
+        self.assertEqual([m[0] for m in tp.matching_models(self.models(), "ipcam")], [model])
 
 
 class LinkedDesignTest(unittest.TestCase):
@@ -249,7 +291,7 @@ class LinkedDesignTest(unittest.TestCase):
         self.assertEqual(target(3), ("new", None, ""))
         model = self.server.add(title="Halter")
         self.assertEqual(target(3), ("suggested", model, "Halter"))
-        tp.link_model(self.client, model, ITEM, WEB)
+        tp.link_model(self.client, model, ITEM, WEB, "Halter")
         self.assertEqual(target(3)[0], "update")
         tp.send(self.client, model, ITEM, WEB, "Halter", 3, FILES)
         self.assertEqual((target(3)[0], target(4)[0]), ("current", "update"))
@@ -282,7 +324,7 @@ class LinkedDesignTest(unittest.TestCase):
         part = base64.urlsafe_b64encode(ITEM.encode()).decode().rstrip("=")
         web = f"https://x.autodesk360.com/g/projects/1/data/dXJuOmFkc2sud2lwcHJvZDpmcy5mb2xkZXI/{part}"
         model = self.server.add("Mine")
-        tp.link_model(self.client, model, ITEM, web)
+        tp.link_model(self.client, model, ITEM, web, "Halter")
         self.assertEqual(tp.linked_item_id(self.client, model), ITEM)
 
     def test_link_to_another_design_is_not_followed(self):

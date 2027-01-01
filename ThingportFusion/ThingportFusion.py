@@ -196,8 +196,11 @@ def _designs_in(folder, cancelled):
 
 def _start_sync(command):
     client, _ = _connect()
-    models = thingport.all_models(client)
     designs, rows, problems = [], [], []
+    listing = _Progress("Reading Thingport model %v of %m", thingport.all_models(client))
+    models = [thingport.with_file_names(client, model) for model in listing]
+    if listing.cancelled():
+        return None
     reading = _Progress("Reading project %v of %m", _items(_app().data.dataProjects))
     for project in reading:
         try:
@@ -234,7 +237,7 @@ def _start_sync(command):
     if not rows:
         _show(f"Nothing to send. {current} designs are up to date in Thingport.")
         return None
-    review = _SyncReview(command, rows, current)
+    review = _SyncReview(command, rows, current, models)
 
     def start():
         # Documents can't be closed while a command runs, so the work starts after it.
@@ -245,59 +248,90 @@ def _start_sync(command):
 
 
 class _SyncReview(adsk.core.InputChangedEventHandler):
-    """A table of what would be sent, with a choice per design."""
+    """A table of what would be sent, with a model search and a choice per design."""
 
-    def __init__(self, command, rows, current):
+    def __init__(self, command, rows, current, models):
         super().__init__()
+        self._models = models
         command.isExecutedWhenPreEmpted = False
         command.okButtonText = "Send"
-        command.setDialogInitialSize(700, 600)
+        command.setDialogInitialSize(900, 600)
         inputs = command.commandInputs
         inputs.addTextBoxCommandInput(
             "info",
             "",
-            f"{len(rows)} designs to check, {current} already up to date. Each one is opened to export it.",
+            f"{len(rows)} designs to check, {current} already up to date. Type in the middle column to find a model. "
+            "Skip with similar models in the list means: please choose.",
             2,
             True,
         )
         inputs.addBoolValueInput("new", "Create models for new designs", True, "", True)
-        table = inputs.addTableCommandInput("designs", "Designs", 2, "3:2")
+        table = inputs.addTableCommandInput("designs", "Designs", 3, "3:2:3")
         table.maximumVisibleRows = 15
-        # Two designs can't share a model, so neither gets it without a choice.
-        suggested = [model_id for _, _, (kind, model_id, _) in rows if kind == "suggested"]
+        # Two designs of one name can't share a model, so neither gets it without a choice.
+        names = [(target[1], file.name.casefold()) for _, file, target in rows if target[0] == "suggested"]
         self._rows = []
         for number, (project, file, (kind, model_id, title)) in enumerate(rows):
+            similar = [] if kind == "update" else thingport.similar_models(models, file.name)
+            new = ("Create a new model", None, False)
+            selected = 1
             if kind == "update":
                 options = [(f"Update to v{file.versionNumber}: {title}", model_id, False)]
+            elif kind == "suggested":
+                others = [m for m in similar if m[0] != model_id]
+                options = [self._add_to((model_id, title)), *map(self._add_to, others), new]
+                selected = int(names.count((model_id, file.name.casefold())) == 1)
             else:
-                options = [("Create a new model", None, False)]
-                if kind == "suggested":
-                    options.insert(0, (f"Add to: {title}", model_id, True))
-            selected = 0 if kind == "suggested" and suggested.count(model_id) > 1 else 1
+                options = [new, *map(self._add_to, similar)]
+                selected = int(not similar)
             name = inputs.addTextBoxCommandInput(
                 f"name{number}", "", html.escape(f"{file.name} v{file.versionNumber} ({project})"), 1, True
             )
+            table.addCommandInput(name, number, 0)
+            if kind != "update":
+                search = inputs.addStringValueInput(f"search{number}", "")
+                search.tooltip = "Part of the model's title or of a file name, or its link"
+                table.addCommandInput(search, number, 1)
             choice = inputs.addDropDownCommandInput(
                 f"choice{number}", "", adsk.core.DropDownStyles.TextListDropDownStyle
             )
-            for index, label in enumerate(["Skip", *(o[0] for o in options)]):
-                choice.listItems.add(label, index == selected)
-            table.addCommandInput(name, number, 0)
-            table.addCommandInput(choice, number, 1)
-            self._rows.append((file, kind, options, choice))
+            table.addCommandInput(choice, number, 2)
+            row = {"file": file, "choice": choice, "default": (options, selected), "new": kind == "new" and not similar}
+            self._fill(row, options, selected)
+            self._rows.append(row)
         command.inputChanged.add(self)
         _handlers.append(self)
 
+    @staticmethod
+    def _add_to(model):
+        return f"Add to: {model[1]}", model[0], True
+
+    @staticmethod
+    def _fill(row, options, selected):
+        row["options"] = options
+        row["choice"].listItems.clear()
+        for index, label in enumerate(["Skip", *(o[0] for o in options)]):
+            row["choice"].listItems.add(label, index == selected)
+
     def jobs(self):
         """(file, model_id, link) of each design to send."""
-        picked = [(file, options, choice.selectedItem.index) for file, _, options, choice in self._rows]
-        return [(file, *options[index - 1][1:]) for file, options, index in picked if index > 0]
+        picked = [(row, row["choice"].selectedItem) for row in self._rows]
+        return [(row["file"], *row["options"][item.index - 1][1:]) for row, item in picked if item and item.index > 0]
 
     def notify(self, args):
         if args.input.id == "new":
-            for _, kind, _, choice in self._rows:
-                if kind == "new":
-                    choice.listItems.item(int(args.input.value)).isSelected = True
+            for row in self._rows:
+                # A model picked through the search stays.
+                if row["new"] and row["options"] is row["default"][0]:
+                    row["choice"].listItems.item(int(args.input.value)).isSelected = True
+        elif args.input.id.startswith("search"):
+            row = self._rows[int(args.input.id.removeprefix("search"))]
+            text = args.input.value
+            if not text.strip():
+                self._fill(row, *row["default"])
+                return
+            hits = thingport.matching_models(self._models, text)
+            self._fill(row, [*map(self._add_to, hits), ("Create a new model", None, False)], int(bool(hits)))
 
 
 def _report(text, problems):

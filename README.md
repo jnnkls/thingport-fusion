@@ -1,7 +1,7 @@
 # Thingport for Fusion
 
 Fusion add-in for Windows and macOS. **Send to Thingport** exports the saved version of the open design as 3MF
-(plate), STEP and F3D (supporting files) and keeps one Thingport model per design.
+(plate), STEP and F3D (supporting files). A Thingport model can hold one or several designs.
 
 ## Install
 
@@ -31,7 +31,9 @@ Nothing is sent before you press **Send**. Designs that are up to date aren't li
   ones with unsaved changes are left out.
 - You can cancel. Run it again for the rest; finished designs are skipped.
 - Drawings and other file types are not sent. For another team, switch to it in Fusion and run it again.
-- Two designs that fit the same model start as **Skip**.
+- Designs are matched by title and by the names of all files. If there are only similar models, the design starts as
+  **Skip** with those models in its list. Type in the middle column to find any other model.
+- Several designs can go into one model, except two of the same name.
 
 ## Files you already have
 
@@ -50,7 +52,7 @@ It opens the file as a new Fusion design that remembers its model. Save it, then
 model. Fusion can't open 3MF files this way, except as below.
 
 **Design already linked:** the same button opens the original design in Fusion, whichever file you send, so you carry on
-in its history. The add-in must be running. The link in the model's description leads to Fusion's website instead, as
+in its history. In a model with several designs it opens the file as a copy. The add-in must be running. The link in the model's description leads to Fusion's website instead, as
 Thingport only allows web links there.
 
 ## Test
