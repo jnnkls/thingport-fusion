@@ -5,7 +5,8 @@ Fusion add-in for Windows and macOS. **Send to Thingport** exports the saved ver
 
 ## Install
 
-1. Unpack, then in Fusion open **Utilities → Add-Ins → Scripts and Add-Ins**, press **+** and pick the
+1. Download `ThingportFusion.zip` from the [latest release](https://github.com/jnnkls/thingport-fusion/releases/latest),
+   unpack it to a place it can stay, then in Fusion open **Utilities → Add-Ins → Scripts and Add-Ins**, press **+** and pick the
    `ThingportFusion` folder. Run it. The two buttons are in the **Add-Ins** menu.
 2. In Thingport, under **Profile → gear next to the API token → MCP permissions**, allow `search_models`, `list_models`,
    `get_model`, `list_model_files`, `upload_model`, `add_model_files`, `set_model_file_role` and `edit_model`. No delete right is needed.
@@ -59,3 +60,7 @@ Thingport only allows web links there.
 ## Test
 
 `python3 -m unittest discover -s tests`
+
+## License
+
+[MIT](LICENSE). Not affiliated with Autodesk or the Thingport project.

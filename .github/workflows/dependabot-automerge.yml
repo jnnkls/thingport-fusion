@@ -1,0 +1,38 @@
+# Dependabot like the Forgejo Renovate template: green minor and patch updates merge themselves,
+# majors stay open for an Agent. GitHub auto-merge waits for the required checks, so protect the
+# default branch with the quality check as required (README "Project Setup"), and allow auto-merge
+# in the repo settings. Plain pull_request trigger: Dependabot PRs get a token scoped by
+# the permissions below; the PR's code never runs here.
+name: dependabot-automerge
+
+on:
+  pull_request:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write # create the ready-for-agent label once
+
+jobs:
+  automerge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Auto-merge minor and patch (after the required checks are green)
+        if: steps.meta.outputs.update-type == 'version-update:semver-minor' || steps.meta.outputs.update-type == 'version-update:semver-patch'
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Majors wait for an Agent
+        if: steps.meta.outputs.update-type == 'version-update:semver-major'
+        run: |
+          gh label create ready-for-agent --color 0E8A16 --description "An Agent may pick this up" --force
+          gh pr edit "$PR_URL" --add-label ready-for-agent
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

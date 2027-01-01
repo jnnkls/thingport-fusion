@@ -1,0 +1,11 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message: # Conventional Commits, or the quality check fails and auto-merge never fires
+      prefix: ci
+    groups:
+      minor-and-patch: # one PR for the safe updates; majors stay single (ready-for-agent)
+        update-types: [minor, patch]

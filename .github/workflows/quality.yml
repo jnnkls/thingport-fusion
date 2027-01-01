@@ -9,21 +9,20 @@ permissions:
 
 jobs:
   quality:
-    runs-on: docker
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      # the toolchain comes from mise.toml only, the same pins as local runs and Agents (ADR 0003)
-      - uses: https://github.com/jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1 (full URL: the runner resolves short names on data.forgejo.org)
-        with:
-          version: 2026.12.21
-          github_token: "" # the job token is the forge's, GitHub would reject it
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
+      # the toolchain comes from mise.toml, the same pins as local runs
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.12.21
       - name: Install scanners (pinned, sha256-verified, linux x64)
         run: |
           set -euo pipefail
@@ -42,14 +41,12 @@ jobs:
           echo "$BIN" >> "$GITHUB_PATH"
       - name: Install wizard (release v0.9.0, sha256-verified)
         id: wizard
-        env:
-          # the forge needs a sign-in for downloads: secret WIZARD_READ_TOKEN (read:repository) if set, else the job token
-          WIZARD_TOKEN: ${{ secrets.WIZARD_READ_TOKEN || github.token }}
         run: |
           set -euo pipefail
           BIN="$HOME/.local/bin"; mkdir -p "$BIN"; cd "$(mktemp -d)"
-          BASE=https://git.jnnkls.dev/jani/wizard/releases/download/v0.9.0
-          for f in wizard-linux-amd64 sha256sums.txt; do curl -fsSLO --connect-timeout 20 --retry 3 --retry-all-errors -H "Authorization: token $WIZARD_TOKEN" "$BASE/$f"; done
+          # public GitHub mirror of the wizard releases (WIZ-29): GitHub runners reach the forge only now and then
+          BASE=https://github.com/jnnkls/wizard/releases/download/v0.9.0
+          for f in wizard-linux-amd64 sha256sums.txt; do curl -fsSLO --connect-timeout 20 --retry 3 --retry-all-errors "$BASE/$f"; done
           grep ' wizard-linux-amd64$' sha256sums.txt | sha256sum -c -
           install -m 755 wizard-linux-amd64 "$BIN/wizard"
           echo "$BIN" >> "$GITHUB_PATH"
@@ -91,8 +88,31 @@ jobs:
         run: ast-grep scan
       - name: Upload SARIF artifact
         if: always()
-        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4 (Forgejo-patched branch-v4)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sarif
           path: opengrep.sarif
           if-no-files-found: ignore
+
+  upload-sarif:
+    needs: quality
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read # private repos: the upload reads the run
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true # no SARIF when opengrep did not run
+        with:
+          name: sarif
+          path: sarif
+      - name: Upload SARIF to code scanning
+        if: hashFiles('sarif/opengrep.sarif') != ''
+        # private repos without GitHub Code Security have no code scanning: the upload fails there,
+        # the findings stay in the sarif artifact and opengrep already failed the quality job
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: sarif/opengrep.sarif

@@ -16,11 +16,13 @@ Fusion add-in (Python standard library only) that syncs designs to Thingport thr
   model and a search per design, 0.5.0 STEP files over 24 MB as ZIP. The sync table opened in a real Fusion; the rest is only tested against a stand-in for Fusion (`tests/test_addin.py`).
 - Open: try 0.5.0 inside Fusion, and Windows. Check there whether `HttpRequest` follows
   redirects with the token and whether it times out.
-- 0.3.0 had a breaker and a security review; the findings are fixed.
+- Breaker and security reviews ran on 0.3.0 and 0.5.0; the findings are fixed.
 - Left out: prompt after saving, category and tags when sending.
 
 ## Pitfalls
 
 - Never read or write `.env*`, keys or `~/.ssh`.
 - Conventional Commits, English, signed, with `Co-Authored-By:` trailer.
-- Release: set `version` in `ThingportFusion.manifest`, tag `vX.Y.Z`; CI attaches `ThingportFusion.zip`.
+- Release: merge the release-please pull request; it sets `version` in `ThingportFusion.manifest`, tags, and CI attaches
+  `ThingportFusion.zip`.
+- The repo moved from Forgejo (`git.jnnkls.dev/jani/thingport-fusion`, archived) to GitHub on 2027-01-01.
