@@ -19,7 +19,8 @@ Fusion add-in for Windows and macOS. **Send to Thingport** exports the saved ver
   deleted, and all other files, such as slicer projects, are left alone.
 - Sending a version again only adds what is missing.
 - The token is in the macOS keychain or Windows Credential Manager. Programs running as you can read it there.
-- Limit: 24 MB per file.
+- Limit: 24 MB per file. A larger STEP is sent as `….step.zip`, which usually shrinks it several times. Unpack it before
+  opening it. 3MF and F3D are compressed already, so a larger one is refused with a message.
 
 ## All designs at once
 

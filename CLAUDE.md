@@ -13,8 +13,8 @@ Fusion add-in (Python standard library only) that syncs designs to Thingport thr
   against a fake server, the keychain on macOS.
 - 0.1.0 sent a design from a real Fusion to a real Thingport. 0.2.0 adds the search list and opening the original
   design from a Thingport link, 0.3.0 syncing all designs, 0.4.0 several designs per
-  model and a search per design. The sync table opened in a real Fusion; the rest is only tested against a stand-in for Fusion (`tests/test_addin.py`).
-- Open: try 0.4.0 inside Fusion, and Windows. Check there whether `HttpRequest` follows
+  model and a search per design, 0.5.0 STEP files over 24 MB as ZIP. The sync table opened in a real Fusion; the rest is only tested against a stand-in for Fusion (`tests/test_addin.py`).
+- Open: try 0.5.0 inside Fusion, and Windows. Check there whether `HttpRequest` follows
   redirects with the token and whether it times out.
 - 0.3.0 had a breaker and a security review; the findings are fixed.
 - Left out: prompt after saving, category and tags when sending.

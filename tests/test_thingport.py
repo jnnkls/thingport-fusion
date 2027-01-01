@@ -1,9 +1,11 @@
 import base64
+import io
 import json
 import os
 import re
 import sys
 import unittest
+import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ThingportFusion"))
 from lib import thingport as tp
@@ -24,7 +26,7 @@ class FakeThingport:
     """Answers like Thingport's MCP endpoint, for the tools the add-in uses."""
 
     def __init__(self):
-        self.models, self.next_id, self.fail_on = {}, 0, None
+        self.models, self.next_id, self.fail_on, self.sent = {}, 0, None, {}
 
     def new_id(self):
         self.next_id += 1
@@ -83,6 +85,7 @@ class FakeThingport:
     def add_model_files(self, model_id, files):
         for f in files:
             self.models[model_id]["files"].append({"id": self.new_id(), "name": f["name"], "kind": f["kind"]})
+            self.sent[f["name"]] = base64.b64decode(f["base64"])
         return {"results": [{"name": f["name"]} for f in files]}
 
     def set_model_file_role(self, model_id, file_id, role):
@@ -184,6 +187,26 @@ class SendTest(unittest.TestCase):
     def test_too_large_file_sends_nothing(self):
         with self.assertRaisesRegex(tp.ThingportError, "24 MB"):
             tp.send(self.client, None, ITEM, WEB, "X", 1, {"3mf": bytes(tp.MAX_FILE_BYTES + 1)})
+        self.assertEqual(self.server.models, {})
+
+    def test_too_large_step_goes_as_zip_and_counts_as_sent(self):
+        step = b"#1=POINT;" * (tp.MAX_FILE_BYTES // 9 + 1)
+        model = self.send(1)  # an older version, so that the update path is covered too
+        for _ in range(2):  # sending again adds nothing
+            tp.send(self.client, model, ITEM, WEB, "Halter", 2, {**FILES, "step": step})
+        kinds = self.server.kinds(model)
+        self.assertEqual(kinds["Halter v2 fusion.step.zip"], "supporting")
+        self.assertNotIn("Halter v2 fusion.step", kinds)
+        self.assertEqual(len(self.server.models[model]["files"]), 6)
+        with zipfile.ZipFile(io.BytesIO(self.server.sent["Halter v2 fusion.step.zip"])) as archive:
+            self.assertEqual(archive.read("Halter v2 fusion.step"), step)
+        self.assertEqual(tp.sync_target(self.client, [], ITEM, "Halter", 2)[0], "current")
+        tp.send(self.client, model, "urn:other", WEB, "LED", 1, FILES, link=True)
+        self.assertEqual(tp.sync_target(self.client, [], ITEM, "Halter", 2)[0], "current")
+
+    def test_step_too_large_even_as_zip_sends_nothing(self):
+        with self.assertRaisesRegex(tp.ThingportError, "STEP.*24 MB"):
+            tp.send(self.client, None, ITEM, WEB, "X", 1, {**FILES, "step": os.urandom(tp.MAX_FILE_BYTES + 1)})
         self.assertEqual(self.server.models, {})
 
     def test_decomposed_umlauts_and_path_characters(self):

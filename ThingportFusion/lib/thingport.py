@@ -3,14 +3,16 @@
 import base64
 import binascii
 import hashlib
+import io
 import json
 import os
 import re
 import unicodedata
+import zipfile
 
 MAX_FILE_BYTES = 24 * 1024 * 1024  # Thingport's limit per MCP call
 # The add-in's own files. Found by this ending alone, as Thingport may change the start of a name.
-OWN_FILE = re.compile(r".* v([0-9]{1,6}) fusion\.(3mf|step|f3d)", re.IGNORECASE | re.DOTALL)
+OWN_FILE = re.compile(r".* v([0-9]{1,6}) fusion\.(3mf|step|f3d)(?:\.zip)?", re.IGNORECASE | re.DOTALL)
 LINK_LINE = "Fusion link, do not edit:"
 
 
@@ -192,7 +194,7 @@ def _own_files(client, model_id, item_id, name):
     return [
         (f, int(m[1]), m[2].lower())
         for f, m in matches
-        if m and (not shared or _plain(re.sub(r" v[0-9]+ fusion\.\w+$", "", f["name"], flags=re.IGNORECASE)) == start)
+        if m and (not shared or _plain(re.sub(r" v[0-9]+ fusion\.[\w.]+$", "", f["name"], flags=re.IGNORECASE)) == start)
     ]
 
 
@@ -219,25 +221,35 @@ def _encoded(name, data):
     return {"name": name, "base64": base64.b64encode(data).decode()}
 
 
+def _zipped(name, data):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(name, data)
+    return buffer.getvalue()
+
+
 def send(client, model_id, item_id, web_url, name, version, files, link=False):
     """Sends `files` ({"3mf": bytes, ...}, 3mf required) as this version and returns the model's id.
 
     `link` ties an existing, unlinked model to the design first. Safe to repeat: files already there are skipped.
     Nothing is deleted; older plates this add-in sent become supporting files.
     """
+    names = {ext: f"{file_base(name)} v{version} fusion.{ext}" for ext in files}
+    # STEP is plain text and shrinks a lot; 3MF and F3D are compressed already.
+    if len(files.get("step", b"")) > MAX_FILE_BYTES:
+        files = {**files, "step": _zipped(names["step"], files["step"])}
+        names["step"] += ".zip"
     for ext, data in files.items():
         if len(data) > MAX_FILE_BYTES:
-            raise ThingportError(f"The {ext.upper()} file is larger than Thingport's 24 MB limit.")
-
-    def filename(ext):
-        return f"{file_base(name)} v{version} fusion.{ext}"
+            zipped = " even as a ZIP" if names[ext].endswith(".zip") else ""
+            raise ThingportError(f"The {ext.upper()} file is larger than Thingport's 24 MB limit{zipped}.")
 
     if model_id is None:
         created = client.call(
             "upload_model",
             title=name,
             description=_link_text(item_id, web_url, name),
-            files=[_encoded(filename("3mf"), files["3mf"])],
+            files=[_encoded(names["3mf"], files["3mf"])],
         )
         model_id = created["model"]["id"]
 
@@ -254,7 +266,7 @@ def send(client, model_id, item_id, web_url, name, version, files, link=False):
     for ext, data in files.items():
         if ext in present:
             continue
-        file = {**_encoded(filename(ext), data), "kind": "plate" if ext == "3mf" else "supporting"}
+        file = {**_encoded(names[ext], data), "kind": "plate" if ext == "3mf" else "supporting"}
         answer = client.call("add_model_files", model_id=model_id, files=[file])
         failed = [r["error"] for r in answer["results"] if r.get("error")]
         if failed:
