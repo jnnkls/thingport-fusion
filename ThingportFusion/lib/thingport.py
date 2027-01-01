@@ -1,6 +1,7 @@
 """Keeps one Thingport model per Fusion design. No Fusion imports, so it runs in plain Python tests."""
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -73,13 +74,6 @@ def is_model_id(text):
     return bool(re.fullmatch(r"[a-z0-9]{1,64}", text))
 
 
-def model_id_from(link):
-    match = re.fullmatch(r"(?:https://[^/\s]+/models/)?([a-z0-9]+)/?(?:[?#].*)?", link.strip())
-    if not match:
-        raise ThingportError("That is not a link to a Thingport model.")
-    return match[1]
-
-
 def find_model(client, item_id):
     mark = marker(item_id)
     hits = [m["id"] for m in client.call("search_models", query=mark, limit=25)["models"]]
@@ -90,16 +84,48 @@ def find_model(client, item_id):
 
 
 def _link_text(item_id, web_url):
-    link = f"[Open in Fusion]({web_url})\n\n" if re.fullmatch(r"https://[^\s()<>]+", web_url) else ""
+    link = f"[Open on Fusion's website]({web_url})\n\n" if re.fullmatch(r"https://[^\s()<>]+", web_url) else ""
     return f"{link}{LINK_LINE} {marker(item_id)}"
+
+
+def linked_item_id(client, model_id):
+    """Fusion's cloud ID of the design a model is linked to, or None. It is a part of the design's web address."""
+    description = client.call("get_model", id=model_id)["description"] or ""
+    for part in re.findall(r"[A-Za-z0-9_-]{20,}", description):
+        try:
+            item_id = base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)).decode()
+        except (binascii.Error, UnicodeDecodeError):
+            continue
+        if f"{LINK_LINE} {marker(item_id)}" in description:
+            return item_id
+    return None
+
+
+def _plain(text):
+    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFC", text)).strip().casefold()
+
+
+def all_models(client):
+    """(id, title) of every model, newest first."""
+    models, page = [], None
+    while page is None or len(page) == 50:
+        page = client.call("list_models", limit=50, offset=len(models))["models"]
+        models += [(m["id"], m["title"]) for m in page]
+    return models
+
+
+def matching_models(models, text, limit=8):
+    """The models whose title has every typed word, or whose link was pasted. Titles that start with the text come first."""
+    linked = [m for m in models if re.search(rf"/models/{m[0]}\b", text)]
+    if linked:
+        return linked
+    typed = _plain(text)
+    hits = [m for m in models if all(word in _plain(m[1]) for word in typed.split())]
+    return sorted(hits, key=lambda m: not _plain(m[1]).startswith(typed))[:limit]
 
 
 def suggest_model(client, name, opened_from=""):
     """(id, title) of the model this design probably belongs to: the one it was opened from, else one of its name."""
-
-    def plain(text):
-        return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFC", text)).strip().casefold()
-
     if is_model_id(opened_from):
         candidates = [opened_from]
     else:
@@ -109,7 +135,7 @@ def suggest_model(client, name, opened_from=""):
         candidates = [
             m["id"]
             for m in found
-            if plain(name) in (plain(m["title"]), plain(os.path.splitext((m["primary_file"] or {}).get("name", ""))[0]))
+            if _plain(name) in (_plain(m["title"]), _plain(os.path.splitext((m["primary_file"] or {}).get("name", ""))[0]))
         ]
     try:
         models = [client.call("get_model", id=i) for i in candidates]

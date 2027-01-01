@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -53,6 +54,10 @@ class FakeThingport:
                 if _matches(query, m["title"] + " " + m["description"])
             ]
         }
+
+    def list_models(self, limit, offset):
+        found = [{"id": i, "title": m["title"]} for i, m in self.models.items()]
+        return {"models": found[offset : offset + limit]}
 
     def get_model(self, id):
         return {"id": id, "title": self.models[id]["title"], "description": self.models[id]["description"] or None}
@@ -214,10 +219,33 @@ class InputTest(unittest.TestCase):
         self.assertNotIn("evil", tp._link_text(ITEM, "https://x/) ![p](https://evil/p.png)"))
         self.assertIn(WEB, tp._link_text(ITEM, WEB))
 
-    def test_model_link(self):
-        self.assertEqual(tp.model_id_from("https://t.example/models/cmyc123?x=1"), "cmyc123")
-        with self.assertRaises(tp.ThingportError):
-            tp.model_id_from("https://t.example/collections/abc")
+    def test_search_while_typing(self):
+        models = [("id1", "Skadis PC-Rack"), ("id2", "Rack Türgriff"), ("id3", "Box")]
+        for text, ids in [("rack", ["id2", "id1"]), ("pc ska", ["id1"]), ("tu\u0308r", ["id2"]), ("xyz", []),
+                          ("https://t.example/models/id3?x=1", ["id3"]), ("", ["id1", "id2", "id3"])]:
+            self.assertEqual([m[0] for m in tp.matching_models(models, text)], ids, text)
+
+
+class LinkedDesignTest(unittest.TestCase):
+    setUp = SendTest.setUp
+
+    def test_all_pages_are_listed(self):
+        for n in range(100):
+            self.server.add(title=str(n))
+        self.assertEqual(len(tp.all_models(self.client)), 100)
+
+    def test_design_is_found_in_the_link(self):
+        part = base64.urlsafe_b64encode(ITEM.encode()).decode().rstrip("=")
+        web = f"https://x.autodesk360.com/g/projects/1/data/dXJuOmFkc2sud2lwcHJvZDpmcy5mb2xkZXI/{part}"
+        model = self.server.add("Mine")
+        tp.link_model(self.client, model, ITEM, web)
+        self.assertEqual(tp.linked_item_id(self.client, model), ITEM)
+
+    def test_link_to_another_design_is_not_followed(self):
+        part = base64.urlsafe_b64encode(b"urn:adsk.wipprod:dm.lineage:other").decode()
+        model = self.server.add(f"https://x/{part}\n\n{tp.LINK_LINE} {tp.marker(ITEM)}")
+        self.assertIsNone(tp.linked_item_id(self.client, model))
+        self.assertIsNone(tp.linked_item_id(self.client, self.server.add("Mine")))
 
 
 if __name__ == "__main__":

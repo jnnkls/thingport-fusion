@@ -7,8 +7,8 @@ Fusion add-in for Windows and macOS. **Send to Thingport** exports the saved ver
 
 1. Unpack, then in Fusion open **Utilities → Add-Ins → Scripts and Add-Ins**, press **+** and pick the
    `ThingportFusion` folder. Run it. The two buttons are in the **Add-Ins** menu.
-2. In Thingport, under **Profile → gear next to the API token → MCP permissions**, allow `search_models`, `get_model`,
-   `list_model_files`, `upload_model`, `add_model_files`, `set_model_file_role` and `edit_model`. No delete right is needed.
+2. In Thingport, under **Profile → gear next to the API token → MCP permissions**, allow `search_models`, `list_models`,
+   `get_model`, `list_model_files`, `upload_model`, `add_model_files`, `set_model_file_role` and `edit_model`. No delete right is needed.
 3. Run **Thingport settings** and enter the address (`https://…`) and API token.
 
 ## How it behaves
@@ -24,19 +24,22 @@ Fusion add-in for Windows and macOS. **Send to Thingport** exports the saved ver
 ## Files you already have
 
 **Design already in Fusion, model already in Thingport:** send the design. If exactly one unlinked model has the same
-title or file name, it is suggested; otherwise paste the model's link. The model keeps its files, tags and description.
+title or file name, it is preselected; otherwise type part of its title, or paste its link, and pick it from the
+list. The model keeps its files, tags and description.
 
 **File only in Thingport (F3D, STEP, STL):** under **Configuration → Send to**, add a **Custom link** for the file types
-`f3d`, `step`, `stp`, `stl`:
+`f3d`, `step`, `stp`, `stl`, `3mf`:
 
 ```text
 fusion360://host/?command=open&file={file_url}&privateInfo={model_id}
 ```
 
 It opens the file as a new Fusion design that remembers its model. Save it, then send it: the add-in suggests that
-model. Fusion can't open 3MF or F3Z files this way.
+model. Fusion can't open 3MF files this way, except as below.
 
-**Design already linked:** **Open in Fusion** in the model's description leads to the original on Fusion's web page.
+**Design already linked:** the same button opens the original design in Fusion, whichever file you send, so you carry on
+in its history. The add-in must be running. The link in the model's description leads to Fusion's website instead, as
+Thingport only allows web links there.
 
 ## Test
 
