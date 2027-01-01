@@ -78,7 +78,7 @@ jobs:
         run: trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL --skip-dirs '**/testdata' --exit-code 1 .
       - name: OSV-Scanner
         if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
-        run: osv-scanner scan source -r .
+        run: osv-scanner scan source --allow-no-lockfiles -r . # the add-in has no dependencies
       - name: Duplicates (jscpd, paths waived in .wizard.toml are skipped)
         if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
         run: |
