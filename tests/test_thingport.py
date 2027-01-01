@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ThingportFusion"))
-from lib import thingport as tp  # noqa: E402
+from lib import thingport as tp
 
 ITEM = "urn:adsk.wipprod:dm.lineage:hC6k4hndRWaeIVhIjvHu8w"
 WEB = "https://example.autodesk360.com/g/data/x"
@@ -56,7 +56,10 @@ class FakeThingport:
         }
 
     def list_models(self, limit, offset):
-        found = [{"id": i, "title": m["title"]} for i, m in self.models.items()]
+        found = [
+            {"id": i, "title": m["title"], "primary_file": m["files"][0] if m["files"] else None}
+            for i, m in self.models.items()
+        ]
         return {"models": found[offset : offset + limit]}
 
     def get_model(self, id):
@@ -91,7 +94,7 @@ class SendTest(unittest.TestCase):
         self.client = tp.Client("https://t.example/", "tp_x", self.server.post)
 
     def send(self, version, model_id=None, name="Halter"):
-        model_id = model_id or tp.find_model(self.client, ITEM)
+        model_id = model_id or (tp.find_model(self.client, ITEM) or [None])[0]
         return tp.send(self.client, model_id, ITEM, WEB, name, version, FILES)
 
     def test_first_send_creates_then_new_version_updates_same_model(self):
@@ -123,7 +126,7 @@ class SendTest(unittest.TestCase):
     def test_slicer_project_and_other_files_stay_plates(self):
         model = self.server.add("Mine", ["Halter.3mf", "Halter v7.3mf", "Halter v8.3mf", "Halter v99.3mf"])
         tp.send(self.client, model, ITEM, WEB, "Halter", 8, FILES, link=True)
-        self.assertEqual(tp.find_model(self.client, ITEM), model)
+        self.assertEqual(tp.find_model(self.client, ITEM), (model, ""))
         kinds = self.server.kinds(model)
         for name in ("Halter.3mf", "Halter v7.3mf", "Halter v8.3mf", "Halter v99.3mf", "Halter v8 fusion.3mf"):
             self.assertEqual(kinds[name], "plate")
@@ -174,7 +177,7 @@ class SuggestTest(unittest.TestCase):
     setUp = SendTest.setUp
 
     def suggest(self, name, opened_from=""):
-        return tp.suggest_model(self.client, name, opened_from)
+        return tp.suggest_model(self.client, tp.all_models(self.client), name, opened_from)
 
     def test_same_title_is_suggested_but_similar_is_not(self):
         model = self.server.add(title="Skadis PC-Rack")
@@ -186,6 +189,16 @@ class SuggestTest(unittest.TestCase):
         for name in ("Halter_v2", "Rev 1.5 mount", "Wall/Hook", "Bob's Clip", "USB-C Holder"):
             model = self.server.add(title=name)
             self.assertEqual(self.suggest(name), (model, name))
+
+    def test_found_among_many_similar_and_with_decomposed_umlauts(self):
+        for n in range(60):
+            self.server.add(title=f"Adapter Wall {n}")
+        model = self.server.add(title="Wall T\u00fcrgriff")
+        self.assertEqual(self.suggest("Wall Tu\u0308rgriff"), (model, "Wall T\u00fcrgriff"))
+
+    def test_file_name_counts_too(self):
+        model = self.server.add(names=["Halter.3mf"], title="Something")
+        self.assertEqual(self.suggest("Halter"), (model, "Something"))
 
     def test_two_same_titles_are_left_to_the_user(self):
         self.server.add(title="Box")
@@ -220,7 +233,7 @@ class InputTest(unittest.TestCase):
         self.assertIn(WEB, tp._link_text(ITEM, WEB))
 
     def test_search_while_typing(self):
-        models = [("id1", "Skadis PC-Rack"), ("id2", "Rack Türgriff"), ("id3", "Box")]
+        models = [("id1", "Skadis PC-Rack", ""), ("id2", "Rack Türgriff", ""), ("id3", "Box", "")]
         for text, ids in [("rack", ["id2", "id1"]), ("pc ska", ["id1"]), ("tu\u0308r", ["id2"]), ("xyz", []),
                           ("https://t.example/models/id3?x=1", ["id3"]), ("", ["id1", "id2", "id3"])]:
             self.assertEqual([m[0] for m in tp.matching_models(models, text)], ids, text)
@@ -228,6 +241,37 @@ class InputTest(unittest.TestCase):
 
 class LinkedDesignTest(unittest.TestCase):
     setUp = SendTest.setUp
+
+    def test_where_a_design_belongs(self):
+        def target(version):
+            return tp.sync_target(self.client, tp.all_models(self.client), ITEM, "Halter", version)
+
+        self.assertEqual(target(3), ("new", None, ""))
+        model = self.server.add(title="Halter")
+        self.assertEqual(target(3), ("suggested", model, "Halter"))
+        tp.link_model(self.client, model, ITEM, WEB)
+        self.assertEqual(target(3)[0], "update")
+        tp.send(self.client, model, ITEM, WEB, "Halter", 3, FILES)
+        self.assertEqual((target(3)[0], target(4)[0]), ("current", "update"))
+        with self.assertRaisesRegex(tp.ThingportError, "newer"):
+            target(2)
+
+    def test_a_send_that_broke_off_is_not_current(self):
+        self.server.fail_on = "add_model_files"
+        with self.assertRaises(tp.ThingportError):
+            tp.send(self.client, None, ITEM, WEB, "Halter", 1, FILES)
+        self.server.fail_on = None
+        self.assertEqual(tp.sync_target(self.client, [], ITEM, "Halter", 1)[0], "update")
+
+    def test_the_real_title_of_a_linked_model_is_returned(self):
+        model = self.server.add(f"{tp.LINK_LINE} {tp.marker(ITEM)}", title="Copied from somebody")
+        self.assertEqual(tp.sync_target(self.client, [], ITEM, "Halter", 1), ("update", model, "Copied from somebody"))
+
+    def test_a_server_repeating_a_page_does_not_hang(self):
+        self.server.list_models = lambda limit, offset: {
+            "models": [{"id": str(i), "title": "x", "primary_file": None} for i in range(50)]
+        }
+        self.assertEqual(len(tp.all_models(self.client)), 50)
 
     def test_all_pages_are_listed(self):
         for n in range(100):

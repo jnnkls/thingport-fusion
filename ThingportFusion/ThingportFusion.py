@@ -1,5 +1,6 @@
-"""Fusion add-in: sends the open design to Thingport."""
+"""Fusion add-in: sends designs to Thingport."""
 
+import html
 import os
 import tempfile
 import traceback
@@ -13,11 +14,18 @@ PANEL_ID = "SolidScriptsAddinsPanel"
 TITLE = "Thingport"
 ATTRIBUTE_GROUP = "thingport-fusion"
 OPEN_EVENT = "thingportFusionOpenOriginal"
+SYNC_EVENT = "thingportFusionSync"
 _handlers = []  # Fusion drops handlers nobody references
+_sync_jobs = []
 
 
 def _app():
     return adsk.core.Application.get()
+
+
+def _show(text):
+    # Names come from elsewhere and the box may render markup.
+    _app().userInterface.messageBox(text.replace("<", "\u2039"), TITLE)
 
 
 def _post(url, headers, body):
@@ -60,12 +68,17 @@ def _load_settings():
     return url, token
 
 
-def _start_send(command):
-    """Runs when the button is pressed. Returns what OK does; without inputs Fusion presses OK by itself."""
-    app = _app()
+def _connect():
     url, token = _load_settings()
     if not token:
         raise thingport.ThingportError("Run 'Thingport settings' first.")
+    return thingport.Client(url, token, _post), url
+
+
+def _start_send(command):
+    """Runs when the button is pressed. Returns what OK does; without inputs Fusion presses OK by itself."""
+    app = _app()
+    client, url = _connect()
     design = adsk.fusion.Design.cast(app.activeProduct)
     if not design:
         raise thingport.ThingportError("Open a design in the Design workspace first.")
@@ -74,15 +87,15 @@ def _start_send(command):
         raise thingport.ThingportError("Save the design first, so that it has a version.")
 
     cloud = document.dataFile
-    client = thingport.Client(url, token, _post)
-    model_id = thingport.find_model(client, cloud.id)
-    if model_id:
-        return lambda: _send(client, url, design, cloud, model_id)
+    linked = thingport.find_model(client, cloud.id)
+    if linked:
+        return lambda: _send(client, url, design, cloud, *linked)
 
     source = document.attributes.itemByName(ATTRIBUTE_GROUP, "modelId")
-    suggested = thingport.suggest_model(client, cloud.name, source.value if source else "")
-    picker = _ModelPicker(command, thingport.all_models(client), suggested)
-    return lambda: _send(client, url, design, cloud, picker.model_id(), link=True)
+    models = thingport.all_models(client)
+    suggested = thingport.suggest_model(client, models, cloud.name, source.value if source else "")
+    picker = _ModelPicker(command, models, suggested)
+    return lambda: _send(client, url, design, cloud, *picker.model(), link=True)
 
 
 class _ModelPicker(adsk.core.InputChangedEventHandler):
@@ -98,7 +111,7 @@ class _ModelPicker(adsk.core.InputChangedEventHandler):
         self._search = inputs.addStringValueInput("search", "Search model")
         self._search.tooltip = "Part of the title, or the model's link"
         self._list = inputs.addRadioButtonGroupCommandInput("model", "Add to")
-        others = [m for m in thingport.matching_models(models, "") if m != suggested]
+        others = [m for m in thingport.matching_models(models, "") if not suggested or m[0] != suggested[0]]
         self._show(([suggested] if suggested else []) + others, selected=1 if suggested else 0)
         command.inputChanged.add(self)
         _handlers.append(self)
@@ -106,13 +119,14 @@ class _ModelPicker(adsk.core.InputChangedEventHandler):
     def _show(self, models, selected):
         self._shown = [(None, "Create a new model"), *models]
         self._list.listItems.clear()
-        for index, (_, title) in enumerate(self._shown):
-            self._list.listItems.add(title, index == selected)
+        for index, model in enumerate(self._shown):
+            self._list.listItems.add(model[1], index == selected)
 
-    def model_id(self):
+    def model(self):
+        """(id, title), with None as the id of a new one."""
         # By position, as two models can have the same title.
         items = self._list.listItems
-        return next(self._shown[i][0] for i in range(items.count) if items.item(i).isSelected)
+        return next(self._shown[i][:2] for i in range(items.count) if items.item(i).isSelected)
 
     def notify(self, args):
         if args.input.id == "search":
@@ -120,7 +134,8 @@ class _ModelPicker(adsk.core.InputChangedEventHandler):
             self._show(hits, selected=1 if hits and self._search.value.strip() else 0)
 
 
-def _send(client, url, design, cloud, model_id, link=False):
+def _upload(client, design, cloud, model_id, link):
+    """Returns the model's id and a note on formats that are missing."""
     with tempfile.TemporaryDirectory() as folder:
         files, skipped = _export(design, folder)
     model_id = thingport.send(
@@ -133,10 +148,203 @@ def _send(client, url, design, cloud, model_id, link=False):
         files,
         link=link and model_id is not None,
     )
-    note = f"\nNot exported: {', '.join(skipped)}" if skipped else ""
-    _app().userInterface.messageBox(
-        f"{cloud.name} v{cloud.versionNumber} is in Thingport.{note}\n{url}/models/{model_id}", TITLE
-    )
+    return model_id, f"\nNot exported: {', '.join(skipped)}" if skipped else ""
+
+
+def _send(client, url, design, cloud, model_id, title, link=False):
+    new = model_id is None
+    model_id, note = _upload(client, design, cloud, model_id, link)
+    where = "a new model" if new else f'"{title}"'
+    _show(f"{cloud.name} v{cloud.versionNumber} is in Thingport, in {where}.{note}\n{url}/models/{model_id}")
+
+
+def _items(collection):
+    return [collection.item(i) for i in range(collection.count)]
+
+
+class _Progress:
+    """Fusion's progress window; looping over `steps` ends early when the user cancels."""
+
+    def __init__(self, text, steps):
+        self._steps = steps
+        self._dialog = _app().userInterface.createProgressDialog()
+        self._dialog.show(TITLE, text, 0, max(len(steps), 1))
+
+    def cancelled(self):
+        adsk.doEvents()
+        return self._dialog.wasCancelled
+
+    def __iter__(self):
+        try:
+            for done, step in enumerate(self._steps):
+                if self.cancelled():
+                    return
+                self._dialog.progressValue = done
+                yield step
+        finally:
+            self._dialog.hide()
+
+
+def _designs_in(folder, cancelled):
+    if cancelled():
+        return []
+    found = [f for f in _items(folder.dataFiles) if f.fileExtension.lower() == "f3d"]
+    for sub in _items(folder.dataFolders):
+        found += _designs_in(sub, cancelled)
+    return found
+
+
+def _start_sync(command):
+    client, _ = _connect()
+    models = thingport.all_models(client)
+    designs, rows, problems = [], [], []
+    reading = _Progress("Reading project %v of %m", _items(_app().data.dataProjects))
+    for project in reading:
+        try:
+            designs += [(project.name, file) for file in _designs_in(project.rootFolder, reading.cancelled)]
+        except Exception:
+            _app().log(traceback.format_exc())
+            problems.append("A project could not be read completely")
+    if reading.cancelled():
+        return None
+    comparing = _Progress("Comparing design %v of %m", designs)
+    current = failed = 0  # failed: in a row
+    for project, file in comparing:
+        name = "A design"
+        try:
+            name = file.name
+            target = thingport.sync_target(client, models, file.id, name, file.versionNumber)
+            failed = 0
+        except Exception as err:
+            _app().log(traceback.format_exc())
+            reason = str(err) if isinstance(err, thingport.ThingportError) else "could not be compared"
+            problems.append(f"{name}: {reason}")
+            failed += 1
+            if failed == 3:
+                raise thingport.ThingportError(f"Stopped after three failures in a row.\n{problems[-1]}") from err
+            continue
+        if target[0] == "current":
+            current += 1
+        else:
+            rows.append((project, file, target))
+    if comparing.cancelled():
+        return None
+    if problems:
+        _report("Not everything could be compared:", problems)
+    if not rows:
+        _show(f"Nothing to send. {current} designs are up to date in Thingport.")
+        return None
+    review = _SyncReview(command, rows, current)
+
+    def start():
+        # Documents can't be closed while a command runs, so the work starts after it.
+        _sync_jobs[:] = review.jobs()
+        _app().fireCustomEvent(SYNC_EVENT)
+
+    return start
+
+
+class _SyncReview(adsk.core.InputChangedEventHandler):
+    """A table of what would be sent, with a choice per design."""
+
+    def __init__(self, command, rows, current):
+        super().__init__()
+        command.isExecutedWhenPreEmpted = False
+        command.okButtonText = "Send"
+        command.setDialogInitialSize(700, 600)
+        inputs = command.commandInputs
+        inputs.addTextBoxCommandInput(
+            "info",
+            "",
+            f"{len(rows)} designs to check, {current} already up to date. Each one is opened to export it.",
+            2,
+            True,
+        )
+        inputs.addBoolValueInput("new", "Create models for new designs", True, "", True)
+        table = inputs.addTableCommandInput("designs", "Designs", 2, "3:2")
+        table.maximumVisibleRows = 15
+        # Two designs can't share a model, so neither gets it without a choice.
+        suggested = [model_id for _, _, (kind, model_id, _) in rows if kind == "suggested"]
+        self._rows = []
+        for number, (project, file, (kind, model_id, title)) in enumerate(rows):
+            if kind == "update":
+                options = [(f"Update to v{file.versionNumber}: {title}", model_id, False)]
+            else:
+                options = [("Create a new model", None, False)]
+                if kind == "suggested":
+                    options.insert(0, (f"Add to: {title}", model_id, True))
+            selected = 0 if kind == "suggested" and suggested.count(model_id) > 1 else 1
+            name = inputs.addTextBoxCommandInput(
+                f"name{number}", "", html.escape(f"{file.name} v{file.versionNumber} ({project})"), 1, True
+            )
+            choice = inputs.addDropDownCommandInput(
+                f"choice{number}", "", adsk.core.DropDownStyles.TextListDropDownStyle
+            )
+            for index, label in enumerate(["Skip", *(o[0] for o in options)]):
+                choice.listItems.add(label, index == selected)
+            table.addCommandInput(name, number, 0)
+            table.addCommandInput(choice, number, 1)
+            self._rows.append((file, kind, options, choice))
+        command.inputChanged.add(self)
+        _handlers.append(self)
+
+    def jobs(self):
+        """(file, model_id, link) of each design to send."""
+        picked = [(file, options, choice.selectedItem.index) for file, _, options, choice in self._rows]
+        return [(file, *options[index - 1][1:]) for file, options, index in picked if index > 0]
+
+    def notify(self, args):
+        if args.input.id == "new":
+            for _, kind, _, choice in self._rows:
+                if kind == "new":
+                    choice.listItems.item(int(args.input.value)).isSelected = True
+
+
+def _report(text, problems):
+    for problem in problems:
+        _app().log(f"{TITLE}: {problem}")
+    shown = "\n".join(problems[:15])
+    more = "\nAll of them are in Fusion's Text Commands window." if len(problems) > 15 else ""
+    _show(f"{text}\n\n{shown}{more}" if problems else text)
+
+
+def _sync_one(client, file, model_id, link):
+    """Returns a note on missing formats."""
+    documents = _app().documents
+    opened = next((d for d in _items(documents) if d.isSaved and d.dataFile.id == file.id), None)
+    if opened and opened.isModified:
+        raise thingport.ThingportError("has unsaved changes")
+    if opened and opened.dataFile.versionNumber != file.versionNumber:
+        raise thingport.ThingportError("is open in another version")
+    document = opened or documents.open(file)
+    try:
+        design = adsk.fusion.Design.cast(document.products.itemByProductType("DesignProductType"))
+        if not design:
+            raise thingport.ThingportError("is not a design")
+        return _upload(client, design, document.dataFile, model_id, link)[1]
+    finally:
+        if not opened:
+            document.close(False)
+
+
+def _sync():
+    client, _ = _connect()
+    jobs, sent, problems = list(_sync_jobs), 0, []
+    _sync_jobs.clear()
+    sending = _Progress("Sending design %v of %m", jobs)
+    for file, model_id, link in sending:
+        try:
+            note = _sync_one(client, file, model_id, link)
+            sent += 1
+            if note:
+                problems.append(f"{file.name}: {note.strip()}")
+        except thingport.ThingportError as err:
+            problems.append(f"{file.name}: {err}")
+        except Exception:
+            _app().log(traceback.format_exc())
+            problems.append(f"{file.name}: Fusion could not open or export it")
+    stopped = " Stopped; run it again for the rest." if sending.cancelled() else ""
+    _report(f"{sent} of {len(jobs)} designs sent.{stopped}", problems)
 
 
 def _settings():
@@ -150,12 +358,13 @@ def _settings():
     url, token = thingport.check_settings(url, token)
     thingport.Client(url, token, _post).call("search_models", query="fusion", limit=1)
     secret_store.save("settings", f"{url} {token}")
-    ui.messageBox("Connected. The token is stored in this computer's keychain or Credential Manager.", TITLE)
+    _show("Connected. The token is stored in this computer's keychain or Credential Manager.")
 
 
 # The last entry runs when the button is pressed and returns what OK does.
 COMMANDS = {
     "thingportSend": ("Send to Thingport", "Send this version as 3MF, STEP and F3D", _start_send),
+    "thingportSync": ("Sync all designs", "Send what Thingport is missing from this team's projects", _start_sync),
     "thingportSettings": ("Thingport settings", "Set the address and API token", lambda command: _settings),
 }
 
@@ -165,10 +374,10 @@ def _guarded(action):
     try:
         return action()
     except thingport.ThingportError as err:
-        _app().userInterface.messageBox(str(err), TITLE)
+        _show(str(err))
     except Exception:
         _app().log(traceback.format_exc())
-        _app().userInterface.messageBox("Something went wrong. Details are in Fusion's Text Commands window.", TITLE)
+        _show("Something went wrong. Details are in Fusion's Text Commands window.")
 
 
 class _Execute(adsk.core.CommandEventHandler):
@@ -199,7 +408,7 @@ class _OpeningFromLink(adsk.core.WebRequestEventHandler):
     def notify(self, args):
         try:
             url, token = _load_settings()
-            # Any website can make such a link. At most it opens a design the user linked themselves.
+            # Any website can make such a link. At most it opens a design this user has access to.
             if not token or not thingport.is_model_id(args.privateInfo):
                 return
             item_id = thingport.linked_item_id(thingport.Client(url, token, _post), args.privateInfo)
@@ -214,6 +423,11 @@ class _OpeningFromLink(adsk.core.WebRequestEventHandler):
 class _OpenOriginal(adsk.core.CustomEventHandler):
     def notify(self, args):
         _guarded(lambda: _app().documents.open(_app().data.findFileById(args.additionalInfo)))
+
+
+class _SyncAfterCommand(adsk.core.CustomEventHandler):
+    def notify(self, args):
+        _guarded(_sync)
 
 
 class _OpenedFromLink(adsk.core.WebRequestEventHandler):
@@ -248,11 +462,13 @@ def run(context):
         definition.commandCreated.add(handler)
         _handlers.append(handler)
         panel.controls.addCommand(definition)
-    _app().unregisterCustomEvent(OPEN_EVENT)
+    for event_id in (OPEN_EVENT, SYNC_EVENT):
+        _app().unregisterCustomEvent(event_id)
     for event, handler in (
         (_app().openingFromURL, _OpeningFromLink()),
         (_app().openedFromURL, _OpenedFromLink()),
         (_app().registerCustomEvent(OPEN_EVENT), _OpenOriginal()),
+        (_app().registerCustomEvent(SYNC_EVENT), _SyncAfterCommand()),
     ):
         event.add(handler)
         _handlers.append(handler)
@@ -260,7 +476,8 @@ def run(context):
 
 def stop(context):
     _remove_buttons()
-    _app().unregisterCustomEvent(OPEN_EVENT)
+    for event_id in (OPEN_EVENT, SYNC_EVENT):
+        _app().unregisterCustomEvent(event_id)
     for handler in _handlers:
         if isinstance(handler, _OpeningFromLink):
             _app().openingFromURL.remove(handler)

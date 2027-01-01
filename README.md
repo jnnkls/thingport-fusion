@@ -21,6 +21,18 @@ Fusion add-in for Windows and macOS. **Send to Thingport** exports the saved ver
 - The token is in the macOS keychain or Windows Credential Manager. Programs running as you can read it there.
 - Limit: 24 MB per file.
 
+## All designs at once
+
+**Sync all designs** reads every project of the active team and compares it with Thingport. A table then shows what would
+happen to each design: update its model, add it to an unlinked model of the same name, create a new one, or skip it.
+Nothing is sent before you press **Send**. Designs that are up to date aren't listed.
+
+- Each design is opened, exported and closed again, so Fusion is busy meanwhile. Designs you have open stay open, and
+  ones with unsaved changes are left out.
+- You can cancel. Run it again for the rest; finished designs are skipped.
+- Drawings and other file types are not sent. For another team, switch to it in Fusion and run it again.
+- Two designs that fit the same model start as **Skip**.
+
 ## Files you already have
 
 **Design already in Fusion, model already in Thingport:** send the design. If exactly one unlinked model has the same

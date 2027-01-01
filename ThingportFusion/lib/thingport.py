@@ -75,12 +75,13 @@ def is_model_id(text):
 
 
 def find_model(client, item_id):
+    """(id, title) of the model linked to the design, or None."""
     mark = marker(item_id)
-    hits = [m["id"] for m in client.call("search_models", query=mark, limit=25)["models"]]
-    hits = [i for i in hits if mark in (client.call("get_model", id=i)["description"] or "")]
+    found = [m["id"] for m in client.call("search_models", query=mark, limit=25)["models"]]
+    hits = [m for m in (client.call("get_model", id=i) for i in found) if mark in (m["description"] or "")]
     if len(hits) > 1:
-        raise ThingportError("Several Thingport models are linked to this design. Remove the link text from all but one.")
-    return hits[0] if hits else None
+        raise ThingportError("Several Thingport models are linked to this design. Remove the link from all but one.")
+    return (hits[0]["id"], hits[0]["title"]) if hits else None
 
 
 def _link_text(item_id, web_url):
@@ -106,17 +107,19 @@ def _plain(text):
 
 
 def all_models(client):
-    """(id, title) of every model, newest first."""
-    models, page = [], None
-    while page is None or len(page) == 50:
+    """(id, title, name of the first file) of every model, newest first."""
+    models, more = {}, True
+    while more:
         page = client.call("list_models", limit=50, offset=len(models))["models"]
-        models += [(m["id"], m["title"]) for m in page]
-    return models
+        before = len(models)
+        models.update({m["id"]: (m["id"], m["title"], (m["primary_file"] or {}).get("name", "")) for m in page})
+        more = len(page) == 50 and len(models) > before
+    return list(models.values())
 
 
 def matching_models(models, text, limit=8):
-    """The models whose title has every typed word, or whose link was pasted. Titles that start with the text come first."""
-    linked = [m for m in models if re.search(rf"/models/{m[0]}\b", text)]
+    """The models whose title has every typed word, or whose link was pasted. Titles starting with the text come first."""
+    linked = [m for m in models if re.search(rf"/models/{re.escape(m[0])}\b", text)]
     if linked:
         return linked
     typed = _plain(text)
@@ -124,24 +127,18 @@ def matching_models(models, text, limit=8):
     return sorted(hits, key=lambda m: not _plain(m[1]).startswith(typed))[:limit]
 
 
-def suggest_model(client, name, opened_from=""):
+def suggest_model(client, models, name, opened_from=""):
     """(id, title) of the model this design probably belongs to: the one it was opened from, else one of its name."""
     if is_model_id(opened_from):
         candidates = [opened_from]
     else:
-        # Thingport's search joins "PC-Rack" to "PCRack" and then misses it, so only the longest word is searched.
-        word = max(re.findall(r"[^\W\d_]+", name) or [name], key=len)
-        found = client.call("search_models", query=word, limit=25)["models"]
-        candidates = [
-            m["id"]
-            for m in found
-            if _plain(name) in (_plain(m["title"]), _plain(os.path.splitext((m["primary_file"] or {}).get("name", ""))[0]))
-        ]
+        names = [(m[0], _plain(m[1]), _plain(os.path.splitext(m[2])[0])) for m in models]
+        candidates = [model_id for model_id, *known in names if _plain(name) in known]
     try:
-        models = [client.call("get_model", id=i) for i in candidates]
+        found = [client.call("get_model", id=i) for i in candidates]
     except ThingportError:  # deleted since, or the id came from another server
         return None
-    free = [(m["id"], m["title"]) for m in models if LINK_LINE not in (m["description"] or "")]
+    free = [(m["id"], m["title"]) for m in found if LINK_LINE not in (m["description"] or "")]
     return free[0] if len(free) == 1 else None
 
 
@@ -151,6 +148,32 @@ def link_model(client, model_id, item_id, web_url):
         raise ThingportError("That Thingport model already belongs to another Fusion design.")
     text = f"{description}\n\n{_link_text(item_id, web_url)}".strip()
     client.call("edit_model", model_id=model_id, description=text)
+
+
+def _own_files(client, model_id):
+    """(file, version, extension) of each file the add-in sent."""
+    listed = client.call("list_model_files", model_id=model_id)["files"]
+    matches = [(f, OWN_FILE.fullmatch(f["name"])) for f in listed]
+    return [(f, int(m[1]), m[2].lower()) for f, m in matches if m]
+
+
+def sync_target(client, models, item_id, name, version):
+    """Where a design belongs, as (kind, model_id, title).
+
+    Kinds: "current" (nothing to send), "update", "suggested" (an unlinked model of that name) and "new".
+    """
+    linked = find_model(client, item_id)
+    if linked:
+        sent = _own_files(client, linked[0])
+        newest = max((v for _, v, _ in sent), default=0)
+        if newest > version:
+            raise ThingportError(f'"{linked[1]}" in Thingport already has v{newest}, newer than v{version}')
+        # A send that broke off left a format out or an older plate in place.
+        complete = {ext for _, v, ext in sent if v == version} >= {"3mf", "step", "f3d"}
+        old_plates = any(v < version and f["kind"] == "plate" for f, v, _ in sent)
+        return ("current" if complete and not old_plates else "update"), *linked
+    suggested = suggest_model(client, models, name)
+    return ("suggested", *suggested) if suggested else ("new", None, "")
 
 
 def _encoded(name, data):
@@ -170,12 +193,6 @@ def send(client, model_id, item_id, web_url, name, version, files, link=False):
     def filename(ext):
         return f"{file_base(name)} v{version} fusion.{ext}"
 
-    def own_files():
-        """(file, version, extension) of each file the add-in sent."""
-        listed = client.call("list_model_files", model_id=model_id)["files"]
-        matches = [(f, OWN_FILE.fullmatch(f["name"])) for f in listed]
-        return [(f, int(m[1]), m[2].lower()) for f, m in matches if m]
-
     if model_id is None:
         created = client.call(
             "upload_model",
@@ -185,7 +202,7 @@ def send(client, model_id, item_id, web_url, name, version, files, link=False):
         )
         model_id = created["model"]["id"]
 
-    sent = own_files()
+    sent = _own_files(client, model_id)
     if any(v > version for _, v, _ in sent):
         raise ThingportError("Thingport already has a newer version of this design.")
     if link:
@@ -201,7 +218,7 @@ def send(client, model_id, item_id, web_url, name, version, files, link=False):
         if failed:
             raise ThingportError(f"{file['name']} could not be saved: {failed[0]}")
 
-    for file, v, _ in own_files():
+    for file, v, _ in _own_files(client, model_id):
         if v < version and file["kind"] == "plate":
             client.call("set_model_file_role", model_id=model_id, file_id=file["id"], role="supporting")
     return model_id
