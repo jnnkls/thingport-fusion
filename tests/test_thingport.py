@@ -1,0 +1,224 @@
+import json
+import os
+import re
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ThingportFusion"))
+from lib import thingport as tp  # noqa: E402
+
+ITEM = "urn:adsk.wipprod:dm.lineage:hC6k4hndRWaeIVhIjvHu8w"
+WEB = "https://example.autodesk360.com/g/data/x"
+FILES = {"3mf": b"m", "step": b"s", "f3d": b"f"}
+
+
+def _matches(query, text):
+    """Thingport's search: punctuation inside a query word is dropped, then words match by their start."""
+    words = re.findall(r"\w+", text.casefold())
+    terms = [re.sub(r"[\W_]", "", t) for t in query.casefold().split()]
+    return bool(terms) and all(any(w.startswith(t) for w in words) for t in terms)
+
+
+class FakeThingport:
+    """Answers like Thingport's MCP endpoint, for the tools the add-in uses."""
+
+    def __init__(self):
+        self.models, self.next_id, self.fail_on = {}, 0, None
+
+    def new_id(self):
+        self.next_id += 1
+        return f"id{self.next_id}"
+
+    def post(self, url, headers, body):
+        assert url == "https://t.example/api/mcp" and headers["Authorization"] == "Bearer tp_x"
+        params = json.loads(body)["params"]
+        if self.fail_on == params["name"]:
+            result = {"isError": True, "content": [{"type": "text", "text": "turned off"}]}
+        else:
+            data = getattr(self, params["name"])(**params["arguments"])
+            result = {"content": [{"type": "text", "text": json.dumps(data)}]}
+        return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": result})
+
+    def add(self, description="", names=(), title=""):
+        model_id = self.new_id()
+        files = [{"id": self.new_id(), "name": n, "kind": "plate"} for n in names]
+        self.models[model_id] = {"title": title, "description": description, "files": files}
+        return model_id
+
+    def search_models(self, query, limit):
+        return {
+            "models": [
+                {"id": i, "title": m["title"], "primary_file": m["files"][0] if m["files"] else None}
+                for i, m in self.models.items()
+                if _matches(query, m["title"] + " " + m["description"])
+            ]
+        }
+
+    def get_model(self, id):
+        return {"id": id, "title": self.models[id]["title"], "description": self.models[id]["description"] or None}
+
+    def edit_model(self, model_id, description):
+        self.models[model_id]["description"] = description
+        return {}
+
+    def upload_model(self, title, description, files):
+        return {"model": {"id": self.add(description, [f["name"] for f in files], title)}}
+
+    def list_model_files(self, model_id):
+        return {"files": self.models[model_id]["files"]}
+
+    def add_model_files(self, model_id, files):
+        for f in files:
+            self.models[model_id]["files"].append({"id": self.new_id(), "name": f["name"], "kind": f["kind"]})
+        return {"results": [{"name": f["name"]} for f in files]}
+
+    def set_model_file_role(self, model_id, file_id, role):
+        next(f for f in self.models[model_id]["files"] if f["id"] == file_id)["kind"] = role
+        return {}
+
+    def kinds(self, model_id):
+        return {f["name"]: f["kind"] for f in self.models[model_id]["files"]}
+
+
+class SendTest(unittest.TestCase):
+    def setUp(self):
+        self.server = FakeThingport()
+        self.client = tp.Client("https://t.example/", "tp_x", self.server.post)
+
+    def send(self, version, model_id=None, name="Halter"):
+        model_id = model_id or tp.find_model(self.client, ITEM)
+        return tp.send(self.client, model_id, ITEM, WEB, name, version, FILES)
+
+    def test_first_send_creates_then_new_version_updates_same_model(self):
+        first = self.send(7)
+        self.assertEqual(
+            self.server.kinds(first),
+            {"Halter v7 fusion.3mf": "plate", "Halter v7 fusion.step": "supporting", "Halter v7 fusion.f3d": "supporting"},
+        )
+        self.assertEqual(self.send(8), first)
+        kinds = self.server.kinds(first)
+        self.assertEqual((kinds["Halter v7 fusion.3mf"], kinds["Halter v8 fusion.3mf"]), ("supporting", "plate"))
+        self.assertEqual(len(kinds), 6)
+
+    def test_sending_again_adds_nothing(self):
+        model = self.send(7)
+        before = list(self.server.models[model]["files"])
+        self.send(7)
+        self.assertEqual(self.server.models[model]["files"], before)
+        self.assertEqual(len(self.server.models), 1)
+
+    def test_retry_after_failure_completes_the_same_model(self):
+        self.server.fail_on = "add_model_files"
+        with self.assertRaises(tp.ThingportError):
+            self.send(7)
+        self.server.fail_on = None
+        self.assertEqual(len(self.server.kinds(self.send(7))), 3)
+        self.assertEqual(len(self.server.models), 1)
+
+    def test_slicer_project_and_other_files_stay_plates(self):
+        model = self.server.add("Mine", ["Halter.3mf", "Halter v7.3mf", "Halter v8.3mf", "Halter v99.3mf"])
+        tp.send(self.client, model, ITEM, WEB, "Halter", 8, FILES, link=True)
+        self.assertEqual(tp.find_model(self.client, ITEM), model)
+        kinds = self.server.kinds(model)
+        for name in ("Halter.3mf", "Halter v7.3mf", "Halter v8.3mf", "Halter v99.3mf", "Halter v8 fusion.3mf"):
+            self.assertEqual(kinds[name], "plate")
+        self.assertTrue(self.server.models[model]["description"].startswith("Mine"))
+
+    def test_older_version_is_refused(self):
+        model = self.send(8)
+        with self.assertRaisesRegex(tp.ThingportError, "newer"):
+            self.send(7)
+        self.assertEqual(self.server.kinds(model)["Halter v8 fusion.3mf"], "plate")
+
+    def test_refused_send_does_not_link_the_model(self):
+        model = self.server.add("Mine", ["Halter v9 fusion.3mf"])
+        with self.assertRaisesRegex(tp.ThingportError, "newer"):
+            tp.send(self.client, model, ITEM, WEB, "Halter", 1, FILES, link=True)
+        self.assertEqual(self.server.models[model]["description"], "Mine")
+
+    def test_rename_neither_duplicates_nor_keeps_old_plates(self):
+        model = self.send(7, name="halter")
+        self.send(7, name="Halter")
+        self.assertEqual(len(self.server.kinds(model)), 3)
+        self.send(8, name="Griff")
+        plates = [n for n, kind in self.server.kinds(model).items() if kind == "plate"]
+        self.assertEqual(plates, ["Griff v8 fusion.3mf"])
+
+    def test_long_names_keep_their_version(self):
+        for name in ("x" * 300, "测" * 300):
+            sent = f"{tp.file_base(name)} v999999 fusion.step"
+            self.assertLessEqual(len(sent.encode()), 240)
+            self.assertTrue(tp.OWN_FILE.fullmatch(sent))
+
+    def test_linked_model_cannot_be_taken_over(self):
+        model = self.send(1)
+        with self.assertRaisesRegex(tp.ThingportError, "another"):
+            tp.link_model(self.client, model, "urn:other", WEB)
+
+    def test_too_large_file_sends_nothing(self):
+        with self.assertRaisesRegex(tp.ThingportError, "24 MB"):
+            tp.send(self.client, None, ITEM, WEB, "X", 1, {"3mf": bytes(tp.MAX_FILE_BYTES + 1)})
+        self.assertEqual(self.server.models, {})
+
+    def test_decomposed_umlauts_and_path_characters(self):
+        model = self.send(1, name="../Tu\u0308r/Griff")
+        self.assertIn("_Tür_Griff v1 fusion.3mf", self.server.kinds(model))
+
+
+class SuggestTest(unittest.TestCase):
+    setUp = SendTest.setUp
+
+    def suggest(self, name, opened_from=""):
+        return tp.suggest_model(self.client, name, opened_from)
+
+    def test_same_title_is_suggested_but_similar_is_not(self):
+        model = self.server.add(title="Skadis PC-Rack")
+        self.server.add(title="Skadis PC-Rack 2")
+        self.assertEqual(self.suggest("skadis pc-rack"), (model, "Skadis PC-Rack"))
+        self.assertIsNone(self.suggest("Skadis"))
+
+    def test_names_with_punctuation_are_found(self):
+        for name in ("Halter_v2", "Rev 1.5 mount", "Wall/Hook", "Bob's Clip", "USB-C Holder"):
+            model = self.server.add(title=name)
+            self.assertEqual(self.suggest(name), (model, name))
+
+    def test_two_same_titles_are_left_to_the_user(self):
+        self.server.add(title="Box")
+        self.server.add(title="Box")
+        self.assertIsNone(self.suggest("Box"))
+
+    def test_model_it_was_opened_from_wins_unless_linked_or_gone(self):
+        self.server.add(title="Box")
+        source = self.server.add(title="Other")
+        self.assertEqual(self.suggest("Box", source), (source, "Other"))
+        tp.link_model(self.client, source, ITEM, WEB)
+        self.assertIsNone(self.suggest("Box", source))
+        self.server.fail_on = "get_model"
+        self.assertIsNone(self.suggest("Box", "gone"))
+
+
+class InputTest(unittest.TestCase):
+    def test_bad_answers_become_readable_errors(self):
+        for status, text in [(401, "{}"), (502, "<html>"), (200, "[]"), (200, "[" * 200000), (403, '{"error":{"message":"off"}}')]:
+            with self.assertRaises(tp.ThingportError):
+                tp.Client("https://t", "tp_x", lambda *_, a=(status, text): a).call("get_model", id="x")
+
+    def test_settings(self):
+        self.assertEqual(tp.check_settings(" https://t.example/ ", " tp_a-B_1 "), ("https://t.example", "tp_a-B_1"))
+        for url, token in [("http://t.example", "tp_a"), ('https://t"x', "tp_a"), ("https://t", 'tp_a" -x'), ("https://t", "tp_a\nb"),
+                           ("https://t:\u0664\u0664\u0663", "tp_a"), ("https://t", "tp_" + "a" * 201)]:
+            with self.assertRaises(tp.ThingportError):
+                tp.check_settings(url, token)
+
+    def test_web_url_cannot_add_markdown(self):
+        self.assertNotIn("evil", tp._link_text(ITEM, "https://x/) ![p](https://evil/p.png)"))
+        self.assertIn(WEB, tp._link_text(ITEM, WEB))
+
+    def test_model_link(self):
+        self.assertEqual(tp.model_id_from("https://t.example/models/cmyc123?x=1"), "cmyc123")
+        with self.assertRaises(tp.ThingportError):
+            tp.model_id_from("https://t.example/collections/abc")
+
+
+if __name__ == "__main__":
+    unittest.main()

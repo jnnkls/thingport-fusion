@@ -1,0 +1,11 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "addin",
+  "id": "6f0f5d0e-7f0a-4b0c-9a51-3c1f0d5b7e21",
+  "author": "Jan-Niklas Niebel",
+  "description": {"": "Send Fusion designs to a self-hosted Thingport library"},
+  "version": "0.1.0",
+  "runOnStartup": true,
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}

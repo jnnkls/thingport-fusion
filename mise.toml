@@ -1,0 +1,4 @@
+# The toolchain: local runs, CI (mise-action) and Agents use these versions; Renovate bumps them here (ADR 0003).
+[tools]
+"bun" = "1.4.5"
+"python" = "3.15.2"

@@ -1,0 +1,98 @@
+name: quality
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: docker
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # the toolchain comes from mise.toml only, the same pins as local runs and Agents (ADR 0003)
+      - uses: https://github.com/jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1 (full URL: the runner resolves short names on data.forgejo.org)
+        with:
+          version: 2026.12.21
+          github_token: "" # the job token is the forge's, GitHub would reject it
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: Install scanners (pinned, sha256-verified, linux x64)
+        run: |
+          set -euo pipefail
+          BIN="$HOME/.local/bin"; mkdir -p "$BIN"; cd "$(mktemp -d)"
+          fetch() { curl -fsSL -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }
+          fetch gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          tar -xzf gitleaks.tgz gitleaks && install gitleaks "$BIN/"
+          fetch trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+          tar -xzf trivy.tgz trivy && install trivy "$BIN/"
+          fetch osv-scanner https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+          install osv-scanner "$BIN/"
+          fetch opengrep https://github.com/opengrep/opengrep/releases/download/v2.0.0/opengrep_linux_x86 37e93f4da5fd04a18c5c1febbdd12f7e98dfccd4d0c9cf2593bcb25eeb462da0
+          install opengrep "$BIN/"
+          fetch ast-grep.zip https://github.com/ast-grep/ast-grep/releases/download/0.51.3/app-x86_64-unknown-linux-gnu.zip 22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47
+          unzip -qo ast-grep.zip ast-grep && install ast-grep "$BIN/"
+          echo "$BIN" >> "$GITHUB_PATH"
+      - name: Install wizard (release v0.9.0, sha256-verified)
+        id: wizard
+        env:
+          # the forge needs a sign-in for downloads: secret WIZARD_READ_TOKEN (read:repository) if set, else the job token
+          WIZARD_TOKEN: ${{ secrets.WIZARD_READ_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          BIN="$HOME/.local/bin"; mkdir -p "$BIN"; cd "$(mktemp -d)"
+          BASE=https://git.jnnkls.dev/jani/wizard/releases/download/v0.9.0
+          for f in wizard-linux-amd64 sha256sums.txt; do curl -fsSLO --connect-timeout 20 --retry 3 --retry-all-errors -H "Authorization: token $WIZARD_TOKEN" "$BASE/$f"; done
+          grep ' wizard-linux-amd64$' sha256sums.txt | sha256sum -c -
+          install -m 755 wizard-linux-amd64 "$BIN/wizard"
+          echo "$BIN" >> "$GITHUB_PATH"
+      # every check reports once the tools are in, so one red check does not hide another's findings
+      - run: wizard check --all
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
+      - name: Conventional commits
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' && github.event_name == 'pull_request' }}
+        run: wizard commit-msg --range ${{ github.event.pull_request.base.sha }}..${{ github.sha }}
+      - name: Secrets (gitleaks, full history of this branch)
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
+        run: gitleaks git --log-opts=HEAD --redact --verbose
+      - name: SAST (opengrep, paths waived in .wizard.toml are skipped)
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          # opengrep-rules (LGPL-2.1 + Commons Clause), pinned; the Semgrep registry no longer serves opengrep
+          RULES=/tmp/opengrep-rules # fixed path: rule ids (tmp.opengrep-rules.<lang>...) stay stable for nosemgrep
+          git clone -q https://github.com/opengrep/opengrep-rules "$RULES" && git -C "$RULES" checkout -q f1d2b562b414783763fd02a6ed2736eaed622efa
+          mapfile -t waived < <(wizard waivers quality.static-analysis)
+          opengrep scan --error --severity ERROR --sarif-output=opengrep.sarif \
+            --config "$RULES/bash" \
+            "${waived[@]/#/--exclude=}" .
+      - name: Trivy fs + config
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
+        run: trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL --skip-dirs '**/testdata' --exit-code 1 .
+      - name: OSV-Scanner
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
+        run: osv-scanner scan source -r .
+      - name: Duplicates (jscpd, paths waived in .wizard.toml are skipped)
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ignore='**/node_modules/**,**/vendor/**,**/dist/**,**/.git/**'
+          while IFS= read -r p; do ignore="$ignore,$p,$p/**"; done < <(wizard waivers quality.no-duplication)
+          bunx jscpd@5.4.3 --threshold 10 --ignore "$ignore" .
+      - name: Rules (ast-grep)
+        if: ${{ !cancelled() && steps.wizard.outcome == 'success' }}
+        run: ast-grep scan
+      - name: Upload SARIF artifact
+        if: always()
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4 (Forgejo-patched branch-v4)
+        with:
+          name: sarif
+          path: opengrep.sarif
+          if-no-files-found: ignore

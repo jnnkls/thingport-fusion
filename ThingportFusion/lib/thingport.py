@@ -1,0 +1,181 @@
+"""Keeps one Thingport model per Fusion design. No Fusion imports, so it runs in plain Python tests."""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import unicodedata
+
+MAX_FILE_BYTES = 24 * 1024 * 1024  # Thingport's limit per MCP call
+# The add-in's own files. Found by this ending alone, as Thingport may change the start of a name.
+OWN_FILE = re.compile(r".* v([0-9]{1,6}) fusion\.(3mf|step|f3d)", re.IGNORECASE | re.DOTALL)
+LINK_LINE = "Fusion link, do not edit:"
+
+
+class ThingportError(Exception):
+    """A problem whose text is meant for the user."""
+
+
+class Client:
+    """`post(url, headers, body) -> (status, text)` does the request."""
+
+    def __init__(self, base_url, token, post):
+        self._url = base_url.rstrip("/") + "/api/mcp"
+        self._headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        self._post = post
+
+    def call(self, tool, **arguments):
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+        )
+        status, text = self._post(self._url, self._headers, body)
+        if status == 401:
+            raise ThingportError("Thingport rejected the API token. Run 'Thingport settings' again.")
+        try:
+            answer = json.loads(text)
+            if status != 200 or "error" in answer:
+                raise ThingportError(f"Thingport answered {status}: {answer['error']['message']}")
+            content = answer["result"]["content"][0]["text"]
+            if answer["result"].get("isError"):
+                raise ThingportError(f"{tool}: {content}")
+            return json.loads(content)
+        except (ValueError, KeyError, IndexError, TypeError, RecursionError) as err:
+            raise ThingportError(f"Unexpected answer from Thingport (HTTP {status}).") from err
+
+
+def check_settings(url, token):
+    """Returns both cleaned up. They reach the OS secret store's command line, so the characters are limited."""
+    url, token = url.strip().rstrip("/"), token.strip()
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?", url):
+        raise ThingportError("The address must look like https://thingport.example.com")
+    if not re.fullmatch(r"tp_[A-Za-z0-9_-]{1,200}", token):
+        raise ThingportError("The API token must start with tp_")
+    return url, token
+
+
+def marker(item_id):
+    """One searchable word for the design; the same on every computer and after a rename."""
+    return "fusion" + hashlib.sha256(item_id.encode()).hexdigest()[:24]
+
+
+def file_base(name):
+    clean = re.sub(r"[^\w .-]", "_", unicodedata.normalize("NFC", name))
+    # Thingport cuts names at 240 bytes, which would lose the version.
+    return clean.encode()[:200].decode(errors="ignore").strip(" .") or "design"
+
+
+def is_model_id(text):
+    return bool(re.fullmatch(r"[a-z0-9]{1,64}", text))
+
+
+def model_id_from(link):
+    match = re.fullmatch(r"(?:https://[^/\s]+/models/)?([a-z0-9]+)/?(?:[?#].*)?", link.strip())
+    if not match:
+        raise ThingportError("That is not a link to a Thingport model.")
+    return match[1]
+
+
+def find_model(client, item_id):
+    mark = marker(item_id)
+    hits = [m["id"] for m in client.call("search_models", query=mark, limit=25)["models"]]
+    hits = [i for i in hits if mark in (client.call("get_model", id=i)["description"] or "")]
+    if len(hits) > 1:
+        raise ThingportError("Several Thingport models are linked to this design. Remove the link text from all but one.")
+    return hits[0] if hits else None
+
+
+def _link_text(item_id, web_url):
+    link = f"[Open in Fusion]({web_url})\n\n" if re.fullmatch(r"https://[^\s()<>]+", web_url) else ""
+    return f"{link}{LINK_LINE} {marker(item_id)}"
+
+
+def suggest_model(client, name, opened_from=""):
+    """(id, title) of the model this design probably belongs to: the one it was opened from, else one of its name."""
+
+    def plain(text):
+        return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFC", text)).strip().casefold()
+
+    if is_model_id(opened_from):
+        candidates = [opened_from]
+    else:
+        # Thingport's search joins "PC-Rack" to "PCRack" and then misses it, so only the longest word is searched.
+        word = max(re.findall(r"[^\W\d_]+", name) or [name], key=len)
+        found = client.call("search_models", query=word, limit=25)["models"]
+        candidates = [
+            m["id"]
+            for m in found
+            if plain(name) in (plain(m["title"]), plain(os.path.splitext((m["primary_file"] or {}).get("name", ""))[0]))
+        ]
+    try:
+        models = [client.call("get_model", id=i) for i in candidates]
+    except ThingportError:  # deleted since, or the id came from another server
+        return None
+    free = [(m["id"], m["title"]) for m in models if LINK_LINE not in (m["description"] or "")]
+    return free[0] if len(free) == 1 else None
+
+
+def link_model(client, model_id, item_id, web_url):
+    description = client.call("get_model", id=model_id)["description"] or ""
+    if LINK_LINE in description:
+        raise ThingportError("That Thingport model already belongs to another Fusion design.")
+    text = f"{description}\n\n{_link_text(item_id, web_url)}".strip()
+    client.call("edit_model", model_id=model_id, description=text)
+
+
+def _encoded(name, data):
+    return {"name": name, "base64": base64.b64encode(data).decode()}
+
+
+def send(client, model_id, item_id, web_url, name, version, files, link=False):
+    """Sends `files` ({"3mf": bytes, ...}, 3mf required) as this version and returns the model's id.
+
+    `link` ties an existing, unlinked model to the design first. Safe to repeat: files already there are skipped.
+    Nothing is deleted; older plates this add-in sent become supporting files.
+    """
+    for ext, data in files.items():
+        if len(data) > MAX_FILE_BYTES:
+            raise ThingportError(f"The {ext.upper()} file is larger than Thingport's 24 MB limit.")
+
+    def filename(ext):
+        return f"{file_base(name)} v{version} fusion.{ext}"
+
+    def own_files():
+        """(file, version, extension) of each file the add-in sent."""
+        listed = client.call("list_model_files", model_id=model_id)["files"]
+        matches = [(f, OWN_FILE.fullmatch(f["name"])) for f in listed]
+        return [(f, int(m[1]), m[2].lower()) for f, m in matches if m]
+
+    if model_id is None:
+        created = client.call(
+            "upload_model",
+            title=name,
+            description=_link_text(item_id, web_url),
+            files=[_encoded(filename("3mf"), files["3mf"])],
+        )
+        model_id = created["model"]["id"]
+
+    sent = own_files()
+    if any(v > version for _, v, _ in sent):
+        raise ThingportError("Thingport already has a newer version of this design.")
+    if link:
+        link_model(client, model_id, item_id, web_url)
+
+    present = {ext for _, v, ext in sent if v == version}
+    for ext, data in files.items():
+        if ext in present:
+            continue
+        file = {**_encoded(filename(ext), data), "kind": "plate" if ext == "3mf" else "supporting"}
+        answer = client.call("add_model_files", model_id=model_id, files=[file])
+        failed = [r["error"] for r in answer["results"] if r.get("error")]
+        if failed:
+            raise ThingportError(f"{file['name']} could not be saved: {failed[0]}")
+
+    for file, v, _ in own_files():
+        if v < version and file["kind"] == "plate":
+            client.call("set_model_file_role", model_id=model_id, file_id=file["id"], role="supporting")
+    return model_id

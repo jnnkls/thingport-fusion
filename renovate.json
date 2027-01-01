@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "postUpdateOptions": ["gomodTidy"],
+  "platformAutomerge": false,
+  "packageRules": [
+    { "matchDatasources": ["docker", "github-actions"], "pinDigests": true },
+    {
+      "description": "Green non-major updates merge themselves",
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "automerge": true
+    },
+    {
+      "description": "Majors stay open for nightshift: an Agent picks up the ready-for-agent PR (nightshift ADR-0015)",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "labels": ["ready-for-agent"]
+    }
+  ]
+}

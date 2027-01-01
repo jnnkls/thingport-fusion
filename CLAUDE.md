@@ -1,0 +1,22 @@
+# Thingport for Fusion
+
+Fusion add-in (Python standard library only) that syncs designs to Thingport through its MCP endpoint.
+
+- `ThingportFusion/ThingportFusion.py`: Fusion UI, export, HTTP through `adsk.core.HttpRequest`
+- `ThingportFusion/lib/thingport.py`: client and sync rules, no Fusion imports
+- `ThingportFusion/lib/secret_store.py`: macOS keychain / Windows Credential Manager
+- Tests: `python3 -m unittest discover -s tests`
+
+## Status (2027-01-01)
+
+- Done: 0.1.0 with sending, updating, linking existing models and files opened from Thingport. Sync rules are tested
+  against a fake server, the keychain on macOS.
+- Open: never run inside Fusion, on Windows, or against a real Thingport. Check there whether `HttpRequest` follows
+  redirects with the token and whether it times out.
+- Left out: prompt after saving, category and tags when sending.
+
+## Pitfalls
+
+- Never read or write `.env*`, keys or `~/.ssh`.
+- Conventional Commits, English, signed, with `Co-Authored-By:` trailer.
+- Release: set `version` in `ThingportFusion.manifest`, tag `vX.Y.Z`; CI attaches `ThingportFusion.zip`.
